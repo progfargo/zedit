@@ -51,6 +51,7 @@ Keyboard.
 | ↑ ↓ PgUp PgDn Home End | Options | choose a page, an option or a command |
 | Space, Enter / Enter | Options | toggle a check box / edit a number or a command's keys (Enter keeps, Escape drops) |
 | Escape | Options | close without applying (Cancel) |
+| ↑ ↓ PgUp PgDn / Enter | path popup | choose an entry of the folder / go into the folder, or take the file; with no entry chosen, accept the path |
 | F6 | anywhere | move the focus to the next panel |
 | Alt+0 | anywhere | hide / show the folder view |
 | Ctrl+B, F7 | anywhere | `zig build` |
@@ -289,6 +290,14 @@ Keyboard.
   and deleted lines until the server sends new ones; turning the option
   off removes them. ZLS reports syntax errors; clangd reports errors and
   warnings as the compiler would.
+- **Path popups** (Open File, Open Folder, New File, Save As): under the
+  path, the popup lists the entries of the folder it is in whose names
+  start with what follows the last `/`: `..` first, then folders, then
+  files (folders only for Open Folder), sorted ignoring case; hidden
+  entries show once a `.` is typed. ↑ ↓ PgUp PgDn choose an entry (↑ from
+  the first returns to the path); Enter on a folder goes into it, on a
+  file takes its path and accepts; Enter with no entry chosen accepts the
+  path as typed.
 - **Open File:** a popup asks for the path, starting where the last opened
   file was, or else as Open Folder does.
 - **New File and Save As:** a popup asks for the path. New File starts in the
@@ -370,7 +379,8 @@ Keyboard.
   opened file replaces. Ctrl+S on an untitled file, and "Save" for one while
   closing or quitting, asks for a name.
 - **Dialogs:** New File, Open File, Open Folder and Save As ask for a path
-  in a popup. With no file open, New File starts in the first open folder
+  in a popup with a list of the folder's entries instead of a file dialog;
+  Open File opens one file at a time. With no file open, New File starts in the first open folder
   instead of the home folder. There are no file templates.
 - **Options:** only the options above are there; fonts, themes, tab widths
   per file type, sessions and the other plugins' pages are not. The

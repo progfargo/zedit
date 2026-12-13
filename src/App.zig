@@ -286,7 +286,7 @@ pub fn init(allocator: Allocator, io: std.Io) !App {
         .quick_open = QuickOpen.init(allocator, io),
         .file_search = FileSearch.init(allocator, io),
         .search_panel = search_panel,
-        .path_prompt = PathPrompt.init(allocator),
+        .path_prompt = PathPrompt.init(allocator, io),
         .watcher = FileWatcher.init(allocator, io),
         .build_menu = BuildMenu.init(allocator, io),
         .lsp_clients = .init(.{
@@ -1541,7 +1541,7 @@ fn showNewFile(self: *App) !void {
     self.path_purpose = .new_file;
     self.path_editor = null;
     self.path_then = .none;
-    try self.path_prompt.show(" New File ", folder);
+    try self.path_prompt.show(" New File ", folder, .files);
 }
 
 /// EditorManager::saveEditorAs; LiteIDE has no untitled files, zedit asks
@@ -1552,7 +1552,7 @@ fn showSaveAs(self: *App, editor: *Editor, then: Then) !void {
     self.path_purpose = .save_as;
     self.path_editor = editor;
     self.path_then = then;
-    try self.path_prompt.show(" Save As ", editor.path orelse folder);
+    try self.path_prompt.show(" Save As ", editor.path orelse folder, .files);
 }
 
 fn cancelPath(self: *App) void {
@@ -1582,7 +1582,7 @@ fn showOpenFile(self: *App) !void {
     self.path_purpose = .open_file;
     self.path_editor = null;
     self.path_then = .none;
-    try self.path_prompt.show(" Open File ", initial);
+    try self.path_prompt.show(" Open File ", initial, .files);
 }
 
 /// FileManager::openFolder, with a path popup for the folder dialog.
@@ -1592,7 +1592,7 @@ pub fn showOpenFolder(self: *App) !void {
     self.path_purpose = .open_folder;
     self.path_editor = null;
     self.path_then = .none;
-    try self.path_prompt.show(" Open Folder ", initial);
+    try self.path_prompt.show(" Open Folder ", initial, .folders);
 }
 
 fn acceptOpenFile(self: *App, path: []const u8) !void {
@@ -2593,7 +2593,7 @@ fn drawBody(self: *App, win: vaxis.Window, arena: Allocator) !void {
     const screen = win.child(.{ .height = content_height });
     if (self.build_menu.visible) try self.build_menu.draw(screen, self.theme, arena);
     if (self.options_dialog.visible) try self.options_dialog.draw(screen, self.theme, arena);
-    if (self.path_prompt.visible) self.path_prompt.draw(screen, self.theme);
+    if (self.path_prompt.visible) try self.path_prompt.draw(screen, self.theme, arena);
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
 }
