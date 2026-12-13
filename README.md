@@ -66,7 +66,8 @@ downloaded by `zig build`.
 | Enter, Shift+Enter | editor | new line with indentation (see Behavior) |
 | Ctrl+Enter / Ctrl+Shift+Enter | editor | insert a line after / before the current one |
 | Tab / Shift+Tab | editor | indent / unindent at the cursor, or the selected lines |
-| Backspace | editor | after a space: unindent; otherwise delete one character |
+| Backspace | editor | after a space: unindent; between an empty pair: delete both; otherwise delete one character |
+| Insert | editor | toggle overwrite mode (`[Over]` in the status bar, block cursor) |
 | Ctrl+Shift+K | editor | delete the selection, or the line |
 | Ctrl+Shift+D | editor | duplicate the selection, or the line |
 | Ctrl+Shift+↑ / ↓ | editor | move the selected lines up / down |
@@ -104,6 +105,18 @@ downloaded by `zig build`.
   the indentation before the cursor rounded down to whole units, adds one
   after a line ending in `{` or `(`, and Enter between `{}` or `()` puts the
   closing bracket on its own line.
+- **Brackets and quotes:** typing `(`, `[`, `{`, `"` or `'` adds the closing
+  character after the cursor, except inside strings and comments, before a
+  letter or digit, after a backslash in a string, and when the typed bracket
+  balances a stray closing one. The closing character typed right after is
+  stepped over, as is a closing bracket or quote already in front of the
+  cursor when it matches. Backspace between an empty pair deletes both.
+  Brackets are counted outside strings and comments: parentheses within the
+  enclosing `{}`/`[]` block, other brackets in the whole file (in the line
+  for files of 5000 lines or more). Plain text files treat only `"` as a
+  string delimiter.
+- **Overwrite mode:** Insert toggles it; typed text replaces the character
+  under the cursor, but not the line break, and the cursor is a block.
 - **Selection and clipboard:** typing, Enter, paste, Backspace and Delete
   replace the selection; Left/Right on a selection go to its start/end;
   words are delimited as in Qt. Copies are kept in zedit and also sent to the
@@ -239,6 +252,12 @@ downloaded by `zig build`.
   not there.
 - **Navigation history:** code folding state is not kept (zedit has no
   folding).
+- **Brackets and quotes:** the closing character a pair inserted is stepped
+  over only by the very next key, instead of also after Enter, Tab,
+  Backspace or paste (where a `)` typed later could skip an unrelated
+  character). Zig files get the same rules as C and C++.
+- **Overwrite mode:** each key typed in overwrite mode is one undo step
+  instead of two (the removed character and the typed one).
 - **Watching files:** paths are checked every half second rather than
   reported by the system, and the option to reload unmodified files without
   asking is not there.

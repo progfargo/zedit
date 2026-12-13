@@ -1246,6 +1246,8 @@ fn samePath(self: *App, a: []const u8, b: []const u8) !bool {
 /// `arena` is reset after the frame is rendered.
 pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     win.hideCursor();
+    // The editor asks for a block cursor in overwrite mode.
+    win.setCursorShape(.default);
 
     const status_height: u16 = 1;
     const content_height: u16 = win.height -| status_height;
@@ -1399,11 +1401,13 @@ fn panel(self: *App, parent: vaxis.Window, x: u16, y: u16, width: u16, height: u
 fn drawStatusBar(self: *App, win: vaxis.Window, arena: Allocator) !void {
     win.fill(.{ .style = self.theme.status_bar });
 
-    const left = try std.fmt.allocPrint(arena, " zedit  Ln {d}, Col {d}  {s}  {s}", .{
+    const left = try std.fmt.allocPrint(arena, " zedit  Ln {d}, Col {d}  {s}  {s}{s}", .{
         self.editor.row + 1,
         try self.editor.cursorColumn() + 1,
         self.editor.line_ending.name(),
         self.editor.indent.name(),
+        // LiteEditor's overwrite label.
+        if (self.editor.overwrite) "  [Over]" else "",
     });
     _ = win.printSegment(.{ .text = left, .style = self.theme.status_bar }, .{ .wrap = .none });
 

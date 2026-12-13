@@ -83,8 +83,19 @@ view_height: usize = 1,
 /// the cursor; any other key brings the cursor back into view.
 follow_cursor: bool = true,
 
+/// Overwrite mode (Insert): typed text replaces the character under the
+/// cursor.
+overwrite: bool = false,
+/// The closing character the last key auto-inserted, right after the
+/// cursor (LiteEditorWidgetBase::m_bLastBraces and m_lastBraceText). It
+/// lasts until the next key.
+last_brace: ?LastBrace = null,
+
 /// The file as it was last loaded or saved (FileManager's file state).
 disk: ?DiskState = null,
+/// `last_brace` while the current key is handled, if the cursor is still
+/// in front of the closing character.
+brace_before_key: ?LastBrace = null,
 
 /// LiteEditorWidgetBase's navigation state; see `takeNavigationState`.
 nav_interesting: bool = false,
@@ -317,6 +328,10 @@ fn detectIndent(rope: Rope, path: []const u8) Indent {
 /// QPlainTextEdit defaults it inherits. Each key is one undo step (see
 /// UndoStack for how plain typing merges).
 pub fn handleKey(self: *Editor, key: Key) !void {
+    // Any key ends the pair the previous key inserted.
+    const brace = self.last_brace;
+    self.last_brace = null;
+    self.brace_before_key = if (brace) |b| (if (b.offset == self.cursorOffset()) b else null) else null;
     if (key.matches('z', .{ .ctrl = true })) return self.undoRedo(.undo);
     if (key.matches('y', .{ .ctrl = true }) or key.matches('z', .{ .ctrl = true, .shift = true })) return self.undoRedo(.redo);
 
@@ -479,12 +494,17 @@ fn dispatchKey(self: *Editor, key: Key) !void {
         _ = try self.deleteSelection();
         return self.insertNewline();
     }
+    if (key.matchesAny(&insert_keys, none)) {
+        self.overwrite = !self.overwrite;
+        return;
+    }
     if (key.matches(Key.backspace, none)) {
         // LiteIDE unindents (an edit block) when the character before the
         // cursor is a space; otherwise this is a plain deletion.
         if (self.selection() == null and self.col > 0 and (try self.loadLine(self.row))[self.col - 1] == ' ') {
             return self.unindent();
         }
+        if (self.selection() == null and try self.autoBackspace()) return;
         self.undo.setMode(.plain);
         if (try self.deleteSelection()) return;
         return self.deleteBackward();
@@ -511,12 +531,425 @@ fn dispatchKey(self: *Editor, key: Key) !void {
     if (key.text) |text| {
         // Ctrl+Alt with text is AltGr on some systems, so it types.
         const shortcut = key.mods.ctrl != key.mods.alt;
-        if (!shortcut and isPrintable(text)) {
-            self.undo.setMode(.plain);
-            _ = try self.deleteSelection();
-            return self.insertText(text);
+        if (!shortcut and isPrintable(text)) return self.typeKeyText(text);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typing, overwrite mode and automatic brackets and quotes
+// (LiteEditorWidgetBase::keyPressEvent and autoBackspace)
+// ---------------------------------------------------------------------------
+
+pub const LastBrace = struct {
+    /// Offset of the closing character.
+    offset: usize,
+    char: u8,
+};
+
+/// QPlainTextEdit's own typing: the selection is replaced; in overwrite
+/// mode the character under the cursor is, unless the cursor is at the end
+/// of the line.
+fn insertTyped(self: *Editor, text: []const u8) !void {
+    self.undo.setMode(.plain);
+    if (try self.deleteSelection()) return self.insertText(text);
+    if (self.overwrite and self.col < self.contentLength(self.row)) {
+        const line = try self.loadLine(self.row);
+        const start = self.cursorOffset();
+        try self.deleteRange(start, start + text_layout.nextBoundary(line, self.col) - self.col);
+    }
+    return self.insertText(text);
+}
+
+/// Moves over the character after the cursor (QTextCursor::Right).
+fn stepRight(self: *Editor) void {
+    self.anchor = null;
+    self.col += 1;
+    self.goal_column = null;
+}
+
+fn closingFor(self: *Editor, char: u8) ?u8 {
+    _ = self;
+    return switch (char) {
+        '{' => '}',
+        '(' => ')',
+        '[' => ']',
+        '\'' => '\'',
+        '"' => '"',
+        // '`' is paired only in Go.
+        else => null,
+    };
+}
+
+fn typeKeyText(self: *Editor, text: []const u8) !void {
+    if (text.len != 1) return self.insertTyped(text);
+    const char = text[0];
+    const line = try self.copyLine(self.row);
+    defer self.allocator.free(line);
+    const col = self.col;
+    const at_end = col >= line.len;
+    const next: ?u8 = if (at_end) null else line[col];
+    const before: ?u8 = if (col == 0) null else line[col - 1];
+    const lexer = self.textLexer();
+
+    // A quote typed at the end of a string steps over the closing quote.
+    if (lexer.lang_support and try self.isEndOfString(line, col) and contains(lexer.quotes, char)) {
+        if (lexer.backslash and before == '\\') return self.insertTyped(text);
+        if (next == char and try self.checkIsMatchBraces(char)) return self.stepRight();
+    }
+
+    if (self.brace_before_key == null and !try self.canAutoComplete(line, col)) return self.insertTyped(text);
+    if (self.brace_before_key) |brace| {
+        if (brace.char == char) return self.stepRight();
+    }
+    if (self.selection() != null) return self.insertTyped(text);
+    const closing = self.closingFor(char);
+    if (try self.isInStringOrComment(line, col)) return self.insertTyped(text);
+    if (closing) |c| {
+        if (contains(lexer.quotes, c) and lexer.backslash and before == '\\') return self.insertTyped(text);
+    }
+    switch (char) {
+        ')', ']', '}' => if (next == char and try self.checkIsMatchBraces(char)) return self.stepRight(),
+        '(', '[', '{' => if (!at_end) {
+            if (next == char) {
+                if (try self.checkIsMatchBraces(char)) return self.stepRight();
+            } else if (search.isLetterOrNumber(codepointAt(line, col))) {
+                return self.insertTyped(text);
+            }
+        },
+        '"', '\'', '`' => if (!at_end) {
+            if (next == char) {
+                if (try self.checkIsMatchBraces(char)) return self.stepRight();
+            } else {
+                if (search.isLetterOrNumber(codepointAt(line, col))) return self.insertTyped(text);
+                if (col > 0 and search.isLetterOrNumber(codepointBefore(line, col))) return self.insertTyped(text);
+            }
+        },
+        else => {},
+    }
+    if (closing) |c| {
+        if (try self.checkIsMatchBraces(char)) {
+            const offset = self.cursorOffset();
+            try self.insertAt(offset, &.{ char, c });
+            self.col += 1;
+            self.markModified();
+            self.last_brace = .{ .offset = offset + 1, .char = c };
+            return;
         }
     }
+    return self.insertTyped(text);
+}
+
+/// LiteEditorWidgetBase::autoBackspace: Backspace between an empty pair
+/// deletes both characters, in one undo step.
+fn autoBackspace(self: *Editor) !bool {
+    if (self.col == 0) return false;
+    const line = try self.copyLine(self.row);
+    defer self.allocator.free(line);
+    const col = self.col;
+    if (try self.isInComment(line, col)) return false;
+    // At the end of the line the character ahead is the line break.
+    const ahead: u8 = if (col < line.len) line[col] else '\n';
+    const behind = line[col - 1];
+    const lexer = self.textLexer();
+    const brackets = (behind == '(' and ahead == ')') or (behind == '[' and ahead == ']') or (behind == '{' and ahead == '}');
+    const quotes = (behind == '"' and ahead == '"') or (behind == '\'' and ahead == '\'') or (behind == '`' and ahead == '`');
+    if (brackets) {
+        if (try self.isInString(line, col)) return false;
+    } else if (quotes) {
+        if (self.brace_before_key == null and col >= 2 and search.isLetterOrNumber(codepointBefore(line, col - 1))) return false;
+        if (!lexer.lang_support) return false;
+        if (!contains(lexer.quotes, ahead)) return false;
+        if (!try self.isInEmptyString(line, col)) return false;
+    } else return false;
+
+    const pos = self.cursorOffset();
+    if (brackets) {
+        const close: u8 = switch (behind) {
+            '(' => ')',
+            '[' => ']',
+            else => '}',
+        };
+        const range = try self.bracketRange(behind, pos);
+        var before: BracketCount = .{};
+        try self.countBrackets(range.start, range.end, behind, close, &before);
+        var after: BracketCount = .{};
+        try self.countBrackets(range.start, pos - 1, behind, close, &after);
+        try self.countBrackets(pos, range.end, behind, close, &after);
+        if (after.total() < before.total()) return false;
+    }
+    try self.deleteRange(pos - 1, pos + 1);
+    self.col -= 1;
+    self.markModified();
+    return true;
+}
+
+fn copyLine(self: *Editor, row: usize) ![]u8 {
+    return self.allocator.dupe(u8, try self.loadLine(row));
+}
+
+fn contains(list: []const u8, char: u8) bool {
+    return std.mem.indexOfScalar(u8, list, char) != null;
+}
+
+fn codepointAt(line: []const u8, index: usize) u21 {
+    const len = std.unicode.utf8ByteSequenceLength(line[index]) catch return line[index];
+    if (index + len > line.len) return line[index];
+    return std.unicode.utf8Decode(line[index .. index + len]) catch line[index];
+}
+
+fn codepointBefore(line: []const u8, index: usize) u21 {
+    var start = index - 1;
+    while (start > 0 and index - start < 4 and line[start] & 0xc0 == 0x80) start -= 1;
+    const cp = codepointAt(line, start);
+    return if (start + (std.unicode.utf8CodepointSequenceLength(cp) catch 1) == index) cp else line[index - 1];
+}
+
+/// What the language's ITextLexer says: KateTextLexer for highlighted
+/// languages, BaseTextLexer for plain text.
+const TextLexer = struct {
+    lang_support: bool,
+    quotes: []const u8,
+    backslash: bool,
+};
+
+fn textLexer(self: *Editor) TextLexer {
+    return if (self.language == .plain)
+        .{ .lang_support = false, .quotes = "\"", .backslash = false }
+    else
+        .{ .lang_support = true, .quotes = "\"'", .backslash = true };
+}
+
+/// A run of one highlighting category (SyntaxHighlighter's tokens: adjacent
+/// spans of the same category are one token).
+const Token = struct {
+    start: usize,
+    end: usize,
+    category: syntax.Category,
+};
+
+/// The tokens of line `row` and the highlighter state at its end.
+fn lineTokens(self: *Editor, row: usize, out: *std.ArrayList(Token)) !syntax.State {
+    var brackets: std.ArrayList(syntax.Bracket) = .empty;
+    defer brackets.deinit(self.allocator);
+    const state = try self.lexBrackets(row, try self.lineStartState(row), &brackets);
+    for (self.spans.items) |span| {
+        if (span.start == span.end) continue;
+        if (out.items.len > 0) {
+            const last = &out.items[out.items.len - 1];
+            if (last.category == span.category and last.end == span.start) {
+                last.end = span.end;
+                continue;
+            }
+        }
+        try out.append(self.allocator, .{ .start = span.start, .end = span.end, .category = span.category });
+    }
+    return state;
+}
+
+fn isInComment(self: *Editor, line: []const u8, col: usize) !bool {
+    if (!self.textLexer().lang_support) return false;
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(self.allocator);
+    const state = try self.lineTokens(self.row, &tokens);
+    if (state != .normal and tokens.items.len == 0) {
+        // An empty line inside a construct: the last token before it decides.
+        var row = self.row;
+        while (row > 0) {
+            row -= 1;
+            tokens.clearRetainingCapacity();
+            _ = try self.lineTokens(row, &tokens);
+            if (tokens.items.len > 0) return tokens.items[tokens.items.len - 1].category == .comment;
+        }
+        return false;
+    }
+    const extra: usize = if (col == line.len) 1 else 0;
+    for (tokens.items) |token| {
+        if (token.category == .comment and col >= token.start and col < token.end + extra) return true;
+    }
+    return false;
+}
+
+fn stringToken(self: *Editor, col: usize, comptime test_fn: fn (Token, usize) bool) !bool {
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(self.allocator);
+    _ = try self.lineTokens(self.row, &tokens);
+    for (tokens.items) |token| {
+        if (token.category == .string and test_fn(token, col)) return true;
+    }
+    return false;
+}
+
+fn coversColumn(token: Token, col: usize) bool {
+    return col >= token.start and col < token.end;
+}
+
+fn coversColumnOfEmpty(token: Token, col: usize) bool {
+    return coversColumn(token, col) and token.end - token.start == 2;
+}
+
+fn endsBeforeColumn(token: Token, col: usize) bool {
+    return col + 1 == token.end;
+}
+
+fn isInString(self: *Editor, line: []const u8, col: usize) !bool {
+    if (self.textLexer().lang_support) return self.stringToken(col, coversColumn);
+    // BaseTextLexer: a quote before and after the cursor on the line.
+    if (col == 0) return false;
+    return std.mem.indexOfScalar(u8, line[col..], '"') != null and std.mem.indexOfScalar(u8, line[0..col], '"') != null;
+}
+
+fn isInEmptyString(self: *Editor, line: []const u8, col: usize) !bool {
+    if (self.textLexer().lang_support) return self.stringToken(col, coversColumnOfEmpty);
+    return col > 0 and col < line.len and line[col - 1] == '"' and line[col] == '"';
+}
+
+fn isEndOfString(self: *Editor, line: []const u8, col: usize) !bool {
+    if (self.textLexer().lang_support) return self.stringToken(col, endsBeforeColumn);
+    return col < line.len and line[col] == '"';
+}
+
+fn isInStringOrComment(self: *Editor, line: []const u8, col: usize) !bool {
+    return try self.isInString(line, col) or try self.isInComment(line, col);
+}
+
+fn canAutoComplete(self: *Editor, line: []const u8, col: usize) !bool {
+    if (!self.textLexer().lang_support) return true;
+    return !try self.isInStringOrComment(line, col);
+}
+
+const BracketCount = struct {
+    errors: usize = 0,
+    still_open: isize = 0,
+
+    /// AutoCompleter::countBracket.
+    fn add(count: *BracketCount, opening: u8, closing: u8, char: u8) void {
+        if (char == opening) count.still_open += 1 else if (char == closing) count.still_open -= 1;
+        if (count.still_open < 0) {
+            count.errors += @intCast(-count.still_open);
+            count.still_open = 0;
+        }
+    }
+
+    fn total(count: BracketCount) usize {
+        return count.errors + @as(usize, @intCast(count.still_open));
+    }
+};
+
+/// AutoCompleter::countBrackets over the code brackets in [from, end).
+fn countBrackets(self: *Editor, from: usize, end: usize, opening: u8, closing: u8, count: *BracketCount) !void {
+    if (from >= end) return;
+    var brackets: std.ArrayList(syntax.Bracket) = .empty;
+    defer brackets.deinit(self.allocator);
+    var row = self.rope.lineOf(from);
+    var state = try self.lineStartState(row);
+    while (row < self.rope.lineCount() and self.rope.lineStart(row) < end) : (row += 1) {
+        brackets.clearRetainingCapacity();
+        state = try self.lexBrackets(row, state, &brackets);
+        const line_start = self.rope.lineStart(row);
+        for (brackets.items) |bracket| {
+            const position = line_start + bracket.index;
+            if (position < from or position >= end) continue;
+            count.add(opening, closing, bracket.char);
+        }
+    }
+}
+
+fn isBlockBracket(char: u8) bool {
+    return char == '{' or char == '}' or char == '[' or char == ']';
+}
+
+/// TextBlockUserData::findPreviousBlockOpenParenthesis: the unmatched '{'
+/// or '[' before the cursor.
+fn findPreviousBlockOpen(self: *Editor, cursor: usize) !?usize {
+    var brackets: std.ArrayList(syntax.Bracket) = .empty;
+    defer brackets.deinit(self.allocator);
+    const cursor_row = self.rope.lineOf(cursor);
+    var ignore: usize = 0;
+    var row = cursor_row + 1;
+    while (row > 0) {
+        row -= 1;
+        brackets.clearRetainingCapacity();
+        _ = try self.lineBrackets(row, &brackets);
+        const line_start = self.rope.lineStart(row);
+        var i = brackets.items.len;
+        while (i > 0) {
+            i -= 1;
+            const bracket = brackets.items[i];
+            if (!isBlockBracket(bracket.char)) continue;
+            if (row == cursor_row and cursor - line_start <= bracket.index + @intFromBool(!bracket.isOpen())) continue;
+            if (!bracket.isOpen()) {
+                ignore += 1;
+            } else if (ignore > 0) {
+                ignore -= 1;
+            } else {
+                return line_start + bracket.index;
+            }
+        }
+    }
+    return null;
+}
+
+/// TextBlockUserData::findNextBlockClosingParenthesis: just past the
+/// unmatched '}' or ']' after the cursor.
+fn findNextBlockClose(self: *Editor, cursor: usize) !?usize {
+    var brackets: std.ArrayList(syntax.Bracket) = .empty;
+    defer brackets.deinit(self.allocator);
+    const cursor_row = self.rope.lineOf(cursor);
+    var ignore: usize = 0;
+    var row = cursor_row;
+    var state = try self.lineStartState(row);
+    while (row < self.rope.lineCount()) : (row += 1) {
+        brackets.clearRetainingCapacity();
+        state = try self.lexBrackets(row, state, &brackets);
+        const line_start = self.rope.lineStart(row);
+        for (brackets.items) |bracket| {
+            if (!isBlockBracket(bracket.char)) continue;
+            if (row == cursor_row and cursor - line_start + @intFromBool(bracket.isOpen()) > bracket.index) continue;
+            if (bracket.isOpen()) {
+                ignore += 1;
+            } else if (ignore > 0) {
+                ignore -= 1;
+            } else {
+                return line_start + bracket.index + 1;
+            }
+        }
+    }
+    return null;
+}
+
+/// Where brackets are counted: parentheses within the enclosing block,
+/// other brackets in the whole file (in the line, from 5000 lines on).
+fn bracketRange(self: *Editor, char: u8, cursor: usize) !struct { start: usize, end: usize } {
+    if (char == '(' or char == ')') {
+        const start = try self.findPreviousBlockOpen(cursor) orelse 0;
+        const end = try self.findNextBlockClose(cursor) orelse self.rope.len();
+        return .{ .start = start, .end = end };
+    }
+    if (self.rope.lineCount() < 5000) return .{ .start = 0, .end = self.rope.len() };
+    const row = self.rope.lineOf(cursor);
+    const next = if (row + 1 < self.rope.lineCount()) self.rope.lineStart(row + 1) else self.rope.len() + 1;
+    return .{ .start = self.rope.lineStart(row), .end = next };
+}
+
+/// LiteEditorWidgetBase::checkIsMatchBraces: false when typing `char` at
+/// the cursor would fix unbalanced brackets, so no partner is added (and a
+/// closing bracket is typed rather than stepped over).
+fn checkIsMatchBraces(self: *Editor, char: u8) !bool {
+    const opening: u8, const closing: u8 = switch (char) {
+        '(', ')' => .{ '(', ')' },
+        '[', ']' => .{ '[', ']' },
+        '{', '}' => .{ '{', '}' },
+        else => return true,
+    };
+    const cursor = self.cursorOffset();
+    const range = try self.bracketRange(char, cursor);
+    var before: BracketCount = .{};
+    try self.countBrackets(range.start, range.end, opening, closing, &before);
+    var after: BracketCount = .{};
+    try self.countBrackets(range.start, cursor, opening, closing, &after);
+    after.add(opening, closing, char);
+    try self.countBrackets(cursor, range.end, opening, closing, &after);
+    return after.total() >= before.total();
 }
 
 /// For a movement key: false if pressed with `base` modifiers, true if with
@@ -1803,6 +2236,8 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
     const cursor_visible = self.row >= self.scroll_row and self.row < self.scroll_row + win.height and
         cursor_column >= self.scroll_column and cursor_column < self.scroll_column + text_width;
     if (focused and cursor_visible) {
+        // QPlainTextEdit draws a block cursor in overwrite mode.
+        if (self.overwrite) win.setCursorShape(.block);
         win.showCursor(
             gutter_width + @as(u16, @intCast(cursor_column - self.scroll_column)),
             @intCast(self.row - self.scroll_row),
@@ -2650,4 +3085,120 @@ test "reload applies the file's changes as one undo step and keeps the view" {
     try editor.undoRedo(.undo);
     try expectText(&editor, "one\ntwo\nthree\nfour\n");
     try testing.expect(editor.modified);
+}
+
+fn zigEditor(text: []const u8) !Editor {
+    var editor = try editorWithText(text);
+    editor.language = .zig;
+    return editor;
+}
+
+test "brackets and quotes complete as in LiteEditorWidgetBase" {
+    {
+        var editor = try zigEditor("");
+        defer editor.deinit();
+        try typeText(&editor, "f(");
+        try expectText(&editor, "f()");
+        try expectCursor(&editor, 0, 2);
+        // The closing bracket typed next steps over the inserted one.
+        try typeText(&editor, ")");
+        try expectText(&editor, "f()");
+        try expectCursor(&editor, 0, 3);
+        // The pair is one undo step.
+        try editor.undoRedo(.undo);
+        try expectText(&editor, "f");
+    }
+    {
+        // Before a letter or digit, nothing is added.
+        var editor = try zigEditor("x");
+        defer editor.deinit();
+        try typeText(&editor, "(");
+        try expectText(&editor, "(x");
+    }
+    {
+        // Typing the opening bracket that fixes a stray closing one adds
+        // no partner.
+        var editor = try zigEditor("foo)");
+        defer editor.deinit();
+        editor.col = 3;
+        try typeText(&editor, "(");
+        try expectText(&editor, "foo()");
+        // A ')' there now matches, so it is stepped over.
+        try typeText(&editor, ")");
+        try expectText(&editor, "foo()");
+        try expectCursor(&editor, 0, 5);
+    }
+    {
+        // Quotes: a pair, then the closing quote is stepped over at the end
+        // of the string.
+        var editor = try zigEditor("");
+        defer editor.deinit();
+        try typeText(&editor, "\"a");
+        try expectText(&editor, "\"a\"");
+        try typeText(&editor, "\"");
+        try expectText(&editor, "\"a\"");
+        try expectCursor(&editor, 0, 3);
+        // Inside a string or comment nothing is added.
+        try typeText(&editor, " // (");
+        try expectText(&editor, "\"a\" // (");
+    }
+    {
+        // After a backslash in a string the quote is typed.
+        var editor = try zigEditor("\"a\\\"");
+        defer editor.deinit();
+        editor.col = 3;
+        try typeText(&editor, "\"");
+        try expectText(&editor, "\"a\\\"\"");
+    }
+    {
+        // Between letters a quote is typed as it is.
+        var editor = try zigEditor("ab");
+        defer editor.deinit();
+        editor.col = 1;
+        try typeText(&editor, "'");
+        try expectText(&editor, "a'b");
+    }
+}
+
+test "backspace deletes an empty pair (autoBackspace)" {
+    var editor = try zigEditor("");
+    defer editor.deinit();
+    try typeText(&editor, "x = [");
+    try expectText(&editor, "x = []");
+    try press(&editor, Key.backspace, .{});
+    try expectText(&editor, "x = ");
+    try typeText(&editor, "\"");
+    try expectText(&editor, "x = \"\"");
+    try press(&editor, Key.backspace, .{});
+    try expectText(&editor, "x = ");
+    // A closing bracket that balances another opening one stays.
+    var unbalanced = try zigEditor("(()");
+    defer unbalanced.deinit();
+    unbalanced.col = 2;
+    try press(&unbalanced, Key.backspace, .{});
+    try expectText(&unbalanced, "()");
+}
+
+test "plain text uses BaseTextLexer" {
+    var editor = try editorWithText("");
+    defer editor.deinit();
+    // A quote at the end of the line pairs even after a letter; the
+    // letters typed next go between the quotes, and '(' before a quote
+    // pairs too.
+    try typeText(&editor, "it's (");
+    try expectText(&editor, "it's ()'");
+}
+
+test "overwrite mode replaces the character under the cursor" {
+    var editor = try editorWithText("abc\nd");
+    defer editor.deinit();
+    try press(&editor, Key.insert, .{});
+    try testing.expect(editor.overwrite);
+    try typeText(&editor, "XY");
+    try expectText(&editor, "XYc\nd");
+    // Not the line break.
+    try typeText(&editor, "ZW");
+    try expectText(&editor, "XYZW\nd");
+    try press(&editor, Key.insert, .{});
+    try testing.expect(!editor.overwrite);
 }
