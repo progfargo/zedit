@@ -431,7 +431,7 @@ pub fn init(allocator: Allocator, io: std.Io) !App {
         .input_dialog = InputDialog.init(allocator),
     };
     try app.editors.append(allocator, editor);
-    app.output.print(.info, "F10 opens the menus. File > Open Folder adds a folder; Ctrl+O opens a file.", .{});
+    app.output.print(.info, "Alt and a menu's underlined letter opens it. File > Open Folder adds a folder; Ctrl+O opens a file.", .{});
     return app;
 }
 
@@ -641,20 +641,15 @@ fn dispatchKey(self: *App, key: Key) !void {
         }
         return;
     }
-    // F10 selects the menu bar (Turbo C, Qt); Alt and a title's letter
-    // opens that menu unless the focused panel uses the key.
-    if (key.matches(Key.f10, .{})) {
-        self.updateMenuState();
-        self.menu_bar.activate();
-        return;
-    }
+    // Alt and a title's letter opens that menu unless the focused panel
+    // uses the key.
     if (MenuBar.menuForAltKey(key)) |index| if (!self.panelUsesAltKey(key)) {
         self.updateMenuState();
         self.menu_bar.open(index);
         return;
     };
-    // QWidget: the Menu key and Shift+F10 ask for the context menu.
-    if (key.matches(Key.f10, .{ .shift = true }) or key.matches(Key.menu, .{})) {
+    // F10 and the Menu key ask for the context menu.
+    if (key.matches(Key.f10, .{}) or key.matches(Key.menu, .{})) {
         if (self.completion.visible) self.completion.hide();
         return self.showKeyboardContextMenu();
     }
@@ -978,7 +973,7 @@ fn inputDialogAction(self: *App, action: InputDialog.Action) !void {
 // Context menus
 // ---------------------------------------------------------------------------
 
-/// Shift+F10 or the Menu key: the focused panel's context menu, at its
+/// F10 or the Menu key: the focused panel's context menu, at its
 /// current row (QContextMenuEvent::Keyboard).
 fn showKeyboardContextMenu(self: *App) !void {
     switch (self.focus) {

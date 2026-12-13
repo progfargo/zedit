@@ -1,6 +1,7 @@
 //! The menu bar on the top row, with pull-down menus in the style of the
-//! old Turbo C IDE and the menus of LiteIDE's main window. F10 selects the
-//! bar, Alt and a title's underlined letter opens that menu.
+//! old Turbo C IDE and the menus of LiteIDE's main window. Alt and a title's
+//! underlined letter, or a click on the title, opens that menu, and F10
+//! closes it; a title is never selected without its menu pulled down.
 //!
 //! Keys while it is active: Left and Right move between the menus, Up and
 //! Down between the items, Enter runs an item or opens a submenu, Escape
@@ -174,8 +175,6 @@ pub const menus = [_]Menu{
 
 pub const State = enum {
     closed,
-    /// A title is selected and no menu is pulled down.
-    bar,
     /// The selected menu is pulled down.
     open,
 };
@@ -204,13 +203,6 @@ submenu_rect: ?mouse.Rect = null,
 
 pub fn active(self: MenuBar) bool {
     return self.state != .closed;
-}
-
-/// F10: selects the first title (Turbo C) without pulling it down.
-pub fn activate(self: *MenuBar) void {
-    self.state = .bar;
-    self.menu = 0;
-    self.submenu_item = null;
 }
 
 pub fn close(self: *MenuBar) void {
@@ -283,7 +275,7 @@ fn byLetter(self: MenuBar, entries: []const Entry, current: usize, letter: u8) ?
 fn switchMenu(self: *MenuBar, step: isize) void {
     const count: isize = menus.len;
     const index: usize = @intCast(@mod(@as(isize, @intCast(self.menu)) + step, count));
-    if (self.state == .open) self.open(index) else self.menu = index;
+    self.open(index);
 }
 
 pub fn handleKey(self: *MenuBar, key: Key) Result {
@@ -297,27 +289,8 @@ pub fn handleKey(self: *MenuBar, key: Key) Result {
     }
     switch (self.state) {
         .closed => return .none,
-        .bar => return self.barKey(key),
         .open => return if (self.submenu_item != null) self.submenuKey(key) else self.menuKey(key),
     }
-}
-
-fn barKey(self: *MenuBar, key: Key) Result {
-    if (key.matchesAny(&.{ Key.left, Key.kp_left }, .{})) {
-        self.switchMenu(-1);
-    } else if (key.matchesAny(&.{ Key.right, Key.kp_right }, .{})) {
-        self.switchMenu(1);
-    } else if (key.matchesAny(&.{ Key.enter, Key.kp_enter, Key.down, Key.kp_down, Key.up, Key.kp_up }, .{})) {
-        self.open(self.menu);
-    } else if (key.matches(Key.escape, .{})) {
-        self.close();
-        return .close;
-    } else if (letterOf(key)) |letter| {
-        for (menus, 0..) |menu, i| {
-            if (menu.mnemonic() == letter) self.open(i);
-        }
-    }
-    return .none;
 }
 
 fn menuKey(self: *MenuBar, key: Key) Result {
@@ -563,18 +536,23 @@ fn press(bar: *MenuBar, codepoint: u21, mods: Key.Modifiers) Result {
     return bar.handleKey(.{ .codepoint = codepoint, .mods = mods });
 }
 
+test "F10 closes an open menu" {
+    var bar: MenuBar = .{};
+    bar.open(2);
+    try testing.expectEqual(Result.close, press(&bar, Key.f10, .{}));
+    try testing.expect(!bar.active());
+}
+
 test "every menu has a distinct mnemonic" {
     for (menus, 0..) |a, i| {
         for (menus[i + 1 ..]) |b| try testing.expect(a.mnemonic() != b.mnemonic());
     }
 }
 
-test "F10, arrows and Enter run an item" {
+test "arrows and Enter run an item" {
     var bar: MenuBar = .{};
-    bar.activate();
-    try testing.expectEqual(State.bar, bar.state);
+    bar.open(0);
     _ = press(&bar, Key.right, .{}); // Edit
-    _ = press(&bar, Key.enter, .{});
     try testing.expectEqual(State.open, bar.state);
     try testing.expectEqual(0, bar.item); // Undo
     _ = press(&bar, Key.down, .{}); // Redo

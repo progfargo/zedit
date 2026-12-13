@@ -71,8 +71,8 @@ zedit ~/src/myproj    # opens the folder in the folder view
 zedit src/main.zig    # opens the file
 ```
 
-1. F10 (or a click) selects the menu bar; Alt with a menu's letter opens
-   it. File > Open Folder (or Ctrl+O for a single file) brings in your
+1. Alt with a menu's underlined letter (or a click on its title) opens
+   the menu. File > Open Folder (or Ctrl+O for a single file) brings in your
    project.
 2. Open a file from the folder view with Enter or a double click. Ctrl+P
    finds a file by name, Ctrl+Shift+O a symbol of the open file.
@@ -149,9 +149,8 @@ Keyboard.
 
 | Key | Action |
 |---|---|
-| F10 | select the menu bar |
 | Alt+F, E, I, V, T, B, K, H | open the File, Edit, Find, View, Tools, Build, Backup or Help menu (a panel's own Alt keys come first) |
-| Shift+F10, Menu | open the context menu of the folder view, the editor or the tab bar |
+| F10, Menu | open the context menu of the folder view, the editor or the tab bar; in a menu, F10 closes the menus |
 | F6 | move the focus to the next panel |
 | Alt+0 | hide / show the folder view |
 | Alt+1 / Alt+2 | show the Output / Search Result panel at the bottom |
@@ -569,7 +568,7 @@ Keyboard.
   resizes it. Menus, popups, dialogs, check boxes and lists take clicks;
   a popup closes on a press outside it. To select text with the
   terminal's own selection, hold Shift.
-- **Context menus:** the right button, Shift+F10 or the Menu key opens one
+- **Context menus:** the right button, F10 or the Menu key opens one
   in the folder view (open, new file or folder, rename, move to the trash
   or delete, copy, paste, copy path, reload and close a folder), in the
   editor (cut, copy, paste, the Advanced and Goto submenus, comment, go to
@@ -598,8 +597,10 @@ Keyboard.
   projects, printing, folding, case conversion, tab conversion, the Edit >
   Settings submenu, Quick Open's other modes, references, rename,
   formatting or imports. Close Folder is also in the File menu. A letter selects items by
-  their first letter instead of an underlined one. Escape in a menu
-  leaves the menu bar instead of keeping its title selected.
+  their first letter instead of an underlined one. F10 opens
+  the context menu instead of selecting the menu bar, and Shift+F10 does
+  nothing. Escape in a menu leaves the menu bar instead of keeping its
+  title selected: a title is never selected without its menu open.
 - **Folders:** zedit starts empty instead of restoring the last session's
   folders and files.
 - **Untitled files:** zedit starts with an empty untitled tab, which the first
