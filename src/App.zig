@@ -2527,8 +2527,10 @@ fn samePath(self: *App, a: []const u8, b: []const u8) !bool {
 /// `arena` is reset after the frame is rendered.
 pub fn draw(self: *App, screen: vaxis.Window, arena: Allocator) !void {
     screen.hideCursor();
-    // The editor asks for a block cursor in overwrite mode.
-    screen.setCursorShape(.default);
+    // Qt's text cursor is a thin line, in the editor and in input fields;
+    // the editor asks for a block in overwrite mode. The terminal's own
+    // default is often a block, so the shape is always set.
+    screen.setCursorShape(.beam);
     if (screen.height < 2) return;
 
     // The menu bar takes the top row.

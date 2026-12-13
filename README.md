@@ -96,7 +96,7 @@ Keyboard.
 | Ctrl+Enter / Ctrl+Shift+Enter | editor | insert a line after / before the current one |
 | Tab / Shift+Tab | editor | indent / unindent at the cursor, or the selected lines |
 | Backspace | editor | after a space: unindent; between an empty pair: delete both; otherwise delete one character |
-| Insert | editor | toggle overwrite mode (`[Over]` in the status bar, block cursor) |
+| Insert | editor | toggle overwrite mode (`[Over]` in the status bar, block cursor instead of the thin line) |
 | Ctrl+Shift+K | editor | delete the selection, or the line |
 | Ctrl+Shift+D | editor | duplicate the selection, or the line |
 | Ctrl+Shift+↑ / ↓ | editor | move the selected lines up / down |
