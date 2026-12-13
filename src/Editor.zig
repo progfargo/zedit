@@ -10,6 +10,7 @@ const Rope = @import("Rope.zig");
 const text_layout = @import("text_layout.zig");
 const file_save = @import("file_save.zig");
 const Theme = @import("theme.zig").Theme;
+const syntax = @import("syntax.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -70,6 +71,14 @@ view_height: usize = 1,
 /// Scratch copy of one line, reused by the key handlers.
 line_buffer: std.ArrayList(u8) = .empty,
 
+language: syntax.Language = .plain,
+/// `line_states.items[i]` is the highlighter state at the start of line
+/// i + 1, known for a prefix of the file. Only kept for languages whose
+/// constructs span lines; cut back whenever the text changes.
+line_states: std.ArrayList(syntax.State) = .empty,
+highlight_buffer: std.ArrayList(u8) = .empty,
+spans: std.ArrayList(syntax.Span) = .empty,
+
 pub fn init(allocator: Allocator) Allocator.Error!Editor {
     return .{
         .allocator = allocator,
@@ -81,6 +90,9 @@ pub fn deinit(self: *Editor) void {
     self.rope.deinit();
     if (self.path) |path| self.allocator.free(path);
     self.line_buffer.deinit(self.allocator);
+    self.line_states.deinit(self.allocator);
+    self.highlight_buffer.deinit(self.allocator);
+    self.spans.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -104,6 +116,8 @@ pub fn open(self: *Editor, io: std.Io, path: []const u8) !void {
     self.modified = false;
     self.line_ending = detectLineEnding(self.rope);
     self.indent = detectIndent(self.rope, path);
+    self.language = syntax.languageForPath(path);
+    self.line_states.clearRetainingCapacity();
     self.row = 0;
     self.col = 0;
     self.goal_column = null;
@@ -207,7 +221,7 @@ pub fn paste(self: *Editor, text: []const u8) !void {
     }
     if (normalized.items.len == 0) return;
 
-    try self.rope.insert(self.cursorOffset(), normalized.items);
+    try self.insertAt(self.row, self.cursorOffset(), normalized.items);
 
     const inserted = normalized.items;
     if (std.mem.lastIndexOfScalar(u8, inserted, '\n')) |last_newline| {
@@ -279,8 +293,24 @@ fn moveToLineEnd(self: *Editor) void {
 }
 
 /// Inserts text without line breaks at the cursor.
+/// All text changes go through `insertAt` and `deleteRange`; `row` is the
+/// line containing `offset` / `start`.
+fn insertAt(self: *Editor, row: usize, offset: usize, text: []const u8) !void {
+    try self.rope.insert(offset, text);
+    self.invalidateHighlight(row);
+}
+
+fn deleteRange(self: *Editor, row: usize, start: usize, end: usize) !void {
+    try self.rope.delete(start, end);
+    self.invalidateHighlight(row);
+}
+
+fn invalidateHighlight(self: *Editor, row: usize) void {
+    self.line_states.shrinkRetainingCapacity(@min(self.line_states.items.len, row));
+}
+
 fn insertText(self: *Editor, text: []const u8) !void {
-    try self.rope.insert(self.cursorOffset(), text);
+    try self.insertAt(self.row, self.cursorOffset(), text);
     self.col += text.len;
     self.modified = true;
     self.goal_column = null;
@@ -306,7 +336,7 @@ fn insertNewline(self: *Editor) !void {
 
     const text = try std.mem.concat(self.allocator, u8, &.{ self.line_ending.bytes(), indent });
     defer self.allocator.free(text);
-    try self.rope.insert(self.cursorOffset(), text);
+    try self.insertAt(self.row, self.cursorOffset(), text);
 
     self.row += 1;
     self.col = indent.len;
@@ -319,12 +349,12 @@ fn deleteBackward(self: *Editor) !void {
     if (self.col > 0) {
         const line = try self.loadLine(self.row);
         const unit_start = text_layout.prevBoundary(line, self.col);
-        try self.rope.delete(line_start + unit_start, line_start + self.col);
+        try self.deleteRange(self.row, line_start + unit_start, line_start + self.col);
         self.col = unit_start;
     } else if (self.row > 0) {
         // Join with the previous line by deleting its line ending.
         const previous_length = self.contentLength(self.row - 1);
-        try self.rope.delete(self.contentEnd(self.row - 1), line_start);
+        try self.deleteRange(self.row - 1, self.contentEnd(self.row - 1), line_start);
         self.row -= 1;
         self.col = previous_length;
     } else {
@@ -339,10 +369,10 @@ fn deleteForward(self: *Editor) !void {
     if (self.col < self.contentLength(self.row)) {
         const line = try self.loadLine(self.row);
         const unit_end = text_layout.nextBoundary(line, self.col);
-        try self.rope.delete(offset, offset + (unit_end - self.col));
+        try self.deleteRange(self.row, offset, offset + (unit_end - self.col));
     } else if (self.row + 1 < self.rope.lineCount()) {
         // Join with the next line by deleting this line's ending.
-        try self.rope.delete(offset, self.rope.lineStart(self.row + 1));
+        try self.deleteRange(self.row, offset, self.rope.lineStart(self.row + 1));
     } else {
         return;
     }
@@ -394,6 +424,7 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
     const cursor_width = text_layout.widthAt(cursor_line, self.col, self.width_method);
     self.scrollToShowCursor(cursor_column, cursor_width, win.height, text_width);
 
+    var state = try self.lineStartState(self.scroll_row);
     var screen_row: u16 = 0;
     while (screen_row < win.height) : (screen_row += 1) {
         const row = self.scroll_row + screen_row;
@@ -408,8 +439,13 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
 
         var line: std.ArrayList(u8) = .empty;
         try self.rope.appendRange(arena, self.rope.lineStart(row), self.contentEnd(row), &line);
+        self.spans.clearRetainingCapacity();
+        state = try syntax.highlightLine(self.allocator, self.language, line.items, state, &self.spans);
+        if (self.language.hasMultilineState() and self.line_states.items.len == row) {
+            try self.line_states.append(self.allocator, state);
+        }
         const text_win = win.child(.{ .x_off = gutter_width, .y_off = screen_row, .height = 1 });
-        drawLine(text_win, line.items, self.scroll_column, self.width_method, theme);
+        drawLine(text_win, line.items, self.spans.items, self.scroll_column, self.width_method, theme);
     }
 
     if (focused) {
@@ -418,6 +454,22 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
             @intCast(self.row - self.scroll_row),
         );
     }
+}
+
+/// The highlighter state at the start of line `row`, lexing forward from the
+/// last known line state if needed.
+fn lineStartState(self: *Editor, row: usize) !syntax.State {
+    if (row == 0 or !self.language.hasMultilineState()) return .normal;
+    while (self.line_states.items.len < row) {
+        const known = self.line_states.items.len;
+        const state: syntax.State = if (known == 0) .normal else self.line_states.items[known - 1];
+        self.highlight_buffer.clearRetainingCapacity();
+        try self.rope.appendRange(self.allocator, self.rope.lineStart(known), self.contentEnd(known), &self.highlight_buffer);
+        self.spans.clearRetainingCapacity();
+        const next = try syntax.highlightLine(self.allocator, self.language, self.highlight_buffer.items, state, &self.spans);
+        try self.line_states.append(self.allocator, next);
+    }
+    return self.line_states.items[row - 1];
 }
 
 fn scrollToShowCursor(self: *Editor, cursor_column: usize, cursor_width: usize, height: usize, width: usize) void {
@@ -431,12 +483,20 @@ fn scrollToShowCursor(self: *Editor, cursor_column: usize, cursor_width: usize, 
 
 /// Draws one line into a one-row window, skipping the first `scroll_column`
 /// columns. Units cut by the left or right edge are drawn as spaces.
-fn drawLine(win: vaxis.Window, line: []const u8, scroll_column: usize, method: text_layout.WidthMethod, theme: Theme) void {
+/// `spans` must be sorted and non-overlapping.
+fn drawLine(win: vaxis.Window, line: []const u8, spans: []const syntax.Span, scroll_column: usize, method: text_layout.WidthMethod, theme: Theme) void {
     var column: usize = 0;
+    var span_index: usize = 0;
     var units = text_layout.UnitIterator.init(line);
     while (units.next()) |unit| {
         const width = unit.width(line, column, method);
         defer column += width;
+
+        while (span_index < spans.len and spans[span_index].end <= unit.start) span_index += 1;
+        const style: vaxis.Style = if (span_index < spans.len and spans[span_index].start <= unit.start)
+            theme.syntax.get(spans[span_index].category)
+        else
+            .{};
 
         if (column + width <= scroll_column) continue;
         if (column >= scroll_column + win.width) return;
@@ -447,12 +507,12 @@ fn drawLine(win: vaxis.Window, line: []const u8, scroll_column: usize, method: t
         switch (unit.kind) {
             .grapheme => {
                 if (fully_visible) {
-                    win.writeCell(@intCast(x), 0, .{ .char = .{ .grapheme = unit.bytes(line), .width = @intCast(width) } });
+                    win.writeCell(@intCast(x), 0, .{ .char = .{ .grapheme = unit.bytes(line), .width = @intCast(width) }, .style = style });
                 } else {
-                    fillSpaces(win, column, width, scroll_column, .{});
+                    fillSpaces(win, column, width, scroll_column, style);
                 }
             },
-            .tab => fillSpaces(win, column, width, scroll_column, .{}),
+            .tab => fillSpaces(win, column, width, scroll_column, style),
             .control => drawAscii(win, text_layout.controlText(line[unit.start]), column, scroll_column, theme.special_char),
             .invalid => drawAscii(win, text_layout.invalidText(line[unit.start]), column, scroll_column, theme.special_char),
         }

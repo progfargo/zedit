@@ -1,7 +1,9 @@
 //! UI styles. `Theme.select` picks a palette from the capabilities libvaxis
 //! detects: 24-bit color, the 16 ANSI colors, or none (NO_COLOR).
 
+const std = @import("std");
 const vaxis = @import("vaxis");
+const Category = @import("syntax.zig").Category;
 const Style = vaxis.Style;
 const Color = vaxis.Color;
 
@@ -21,6 +23,8 @@ pub const Theme = struct {
     message_error: Style,
     /// Commands zedit runs ("$ zig build") and the input prompt.
     message_command: Style,
+    /// One style per LiteIDE color-scheme entry.
+    syntax: SyntaxStyles,
 
     pub fn select(caps: vaxis.Vaxis.Capabilities) Theme {
         if (caps.no_color) return monochrome;
@@ -28,6 +32,8 @@ pub const Theme = struct {
         return basic16;
     }
 };
+
+pub const SyntaxStyles = std.EnumArray(Category, Style);
 
 fn rgb(hex: u24) Color {
     return .{ .rgb = .{ @truncate(hex >> 16), @truncate(hex >> 8), @truncate(hex) } };
@@ -49,6 +55,27 @@ pub const truecolor: Theme = .{
     .message_warning = .{ .fg = rgb(0xc89a2c) },
     .message_error = .{ .fg = rgb(0xd9534f), .bold = true },
     .message_command = .{ .fg = rgb(0x4fa3e0), .bold = true },
+    // LiteIDE's default scheme assigns the categories below; its colors are
+    // for a white background, so these are mid-tones in the same hues.
+    // Function, FuncDecl and Symbol are plain text there.
+    .syntax = .init(.{
+        .normal = .{},
+        .keyword = .{ .fg = rgb(0x5f8fd8), .bold = true },
+        .data_type = .{ .fg = rgb(0x5f8fd8) },
+        .predeclared = .{ .fg = rgb(0x5f8fd8) },
+        .builtin_func = .{ .fg = rgb(0x5f8fd8) },
+        .func_decl = .{},
+        .decimal = .{ .fg = rgb(0xb072c8) },
+        .base_n = .{ .fg = rgb(0xb072c8) },
+        .float = .{ .fg = rgb(0xb072c8) },
+        .char = .{ .fg = rgb(0xc8705a) },
+        .string = .{ .fg = rgb(0x5fa857) },
+        .placeholder = .{ .fg = rgb(0x3aa8a8) },
+        .comment = .{ .fg = rgb(0x5f9a5f) },
+        .todo = .{ .fg = rgb(0x5f9a5f), .bold = true, .reverse = true },
+        .alert = .{ .fg = rgb(0xd9534f) },
+        .symbol = .{},
+    }),
 };
 
 const black = 0;
@@ -74,6 +101,24 @@ pub const basic16: Theme = .{
     .message_warning = .{ .fg = .{ .index = yellow } },
     .message_error = .{ .fg = .{ .index = red }, .bold = true },
     .message_command = .{ .fg = .{ .index = cyan }, .bold = true },
+    .syntax = .init(.{
+        .normal = .{},
+        .keyword = .{ .fg = .{ .index = blue }, .bold = true },
+        .data_type = .{ .fg = .{ .index = blue } },
+        .predeclared = .{ .fg = .{ .index = blue } },
+        .builtin_func = .{ .fg = .{ .index = blue } },
+        .func_decl = .{},
+        .decimal = .{ .fg = .{ .index = magenta } },
+        .base_n = .{ .fg = .{ .index = magenta } },
+        .float = .{ .fg = .{ .index = magenta } },
+        .char = .{ .fg = .{ .index = red } },
+        .string = .{ .fg = .{ .index = green } },
+        .placeholder = .{ .fg = .{ .index = cyan } },
+        .comment = .{ .fg = .{ .index = green } },
+        .todo = .{ .fg = .{ .index = green }, .bold = true, .reverse = true },
+        .alert = .{ .fg = .{ .index = red } },
+        .symbol = .{},
+    }),
 };
 
 pub const monochrome: Theme = .{
@@ -90,4 +135,22 @@ pub const monochrome: Theme = .{
     .message_warning = .{ .bold = true },
     .message_error = .{ .bold = true },
     .message_command = .{ .bold = true },
+    .syntax = .init(.{
+        .normal = .{},
+        .keyword = .{ .bold = true },
+        .data_type = .{},
+        .predeclared = .{},
+        .builtin_func = .{},
+        .func_decl = .{},
+        .decimal = .{},
+        .base_n = .{},
+        .float = .{},
+        .char = .{},
+        .string = .{},
+        .placeholder = .{},
+        .comment = .{ .dim = true },
+        .todo = .{ .bold = true, .reverse = true },
+        .alert = .{ .bold = true },
+        .symbol = .{},
+    }),
 };

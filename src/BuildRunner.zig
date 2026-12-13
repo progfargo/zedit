@@ -55,7 +55,8 @@ process_id: Child.Id = undefined,
 /// Owned by the UI thread; null when closed.
 stdin: ?File = null,
 task: ?std.Io.Future(void) = null,
-stop_requests: u8 = 0,
+/// Runs the stop sequence; see `stop`.
+stop_task: ?std.Io.Future(void) = null,
 
 /// Shared with the task; guarded by `mutex`.
 mutex: std.Io.Mutex = .init,
@@ -77,7 +78,8 @@ pub fn deinit(self: *BuildRunner) void {
 /// Kills a running child and joins the task. Idempotent.
 pub fn shutdown(self: *BuildRunner) void {
     if (!self.running) return;
-    self.signal(true);
+    self.cancelStop();
+    self.signal(.KILL);
     // Cancel rather than await: a grandchild outside the process group could
     // keep the pipe open indefinitely.
     if (self.task) |*task| task.cancel(self.io);
@@ -132,7 +134,6 @@ pub fn start(self: *BuildRunner, command: Command, cwd: []const u8) !void {
     self.pending.clearRetainingCapacity();
     self.result = null;
     self.lost_bytes = 0;
-    self.stop_requests = 0;
 
     self.task = io.concurrent(runTask, .{ self, outputs }) catch |err| {
         for (outputs) |output| if (output) |file| file.close(io);
@@ -143,22 +144,59 @@ pub fn start(self: *BuildRunner, command: Command, cwd: []const u8) !void {
     self.running = true;
 }
 
-/// Asks the child to stop; a second request kills it.
-pub fn stop(self: *BuildRunner) void {
-    if (!self.running) return;
-    self.stop_requests +|= 1;
-    self.signal(self.stop_requests > 1);
+/// Stops the child the way LiteIDE does: SIGINT; if it is still running
+/// 200 ms later, SIGTERM; 100 ms after that, SIGKILL. On Windows the process
+/// is terminated at once. Returns false if a stop is already in progress.
+pub fn stop(self: *BuildRunner) !bool {
+    if (!self.running or self.stop_task != null) return false;
+    if (builtin.os.tag == .windows) {
+        self.signal(.KILL);
+        return true;
+    }
+    self.stop_task = try self.io.concurrent(stopSequence, .{self});
+    return true;
 }
 
-fn signal(self: *BuildRunner, force: bool) void {
+pub fn stopping(self: BuildRunner) bool {
+    return self.stop_task != null;
+}
+
+fn stopSequence(self: *BuildRunner) void {
+    const steps = [_]struct { Signal, i64 }{ .{ .INT, 200 }, .{ .TERM, 100 }, .{ .KILL, 0 } };
+    for (steps) |step| {
+        if (self.finished()) return;
+        self.signal(step[0]);
+        if (step[1] > 0) self.io.sleep(.fromMilliseconds(step[1]), .awake) catch return;
+    }
+}
+
+fn cancelStop(self: *BuildRunner) void {
+    if (self.stop_task) |*task| task.cancel(self.io);
+    self.stop_task = null;
+}
+
+fn finished(self: *BuildRunner) bool {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    return self.result != null;
+}
+
+const Signal = enum { INT, TERM, KILL };
+
+fn signal(self: *BuildRunner, sig: Signal) void {
     switch (builtin.os.tag) {
         .windows => {
             const windows = std.os.windows;
             _ = windows.ntdll.NtTerminateProcess(self.process_id, @fromBackingInt(1));
         },
         else => {
+            const posix_signal: std.posix.SIG = switch (sig) {
+                .INT => .INT,
+                .TERM => .TERM,
+                .KILL => .KILL,
+            };
             // A negative id signals the whole process group.
-            std.posix.kill(-self.process_id, if (force) .KILL else .TERM) catch {};
+            std.posix.kill(-self.process_id, posix_signal) catch {};
         },
     }
 }
@@ -186,6 +224,7 @@ pub fn poll(self: *BuildRunner, out: *std.ArrayList(u8)) Allocator.Error!?Result
     if (result == null) return null;
     self.task.?.await(self.io);
     self.task = null;
+    self.cancelStop();
     self.closeInput();
     self.running = false;
     return result;

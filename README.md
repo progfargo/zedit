@@ -1,7 +1,8 @@
 # zedit
 
 A terminal IDE for Zig, modeled on [LiteIDE](https://github.com/visualfc/liteide):
-a file tree, an editor and an output panel in one terminal window.
+a file tree, an editor and an output panel in one terminal window. Keys and
+behavior follow LiteIDE's defaults wherever a terminal allows.
 
 ## Building
 
@@ -22,8 +23,10 @@ downloaded by `zig build`.
 | Key | Where | Action |
 |---|---|---|
 | F6 | anywhere | move the focus to the next panel |
-| Ctrl+B / Ctrl+R / Ctrl+T | anywhere | `zig build` / `zig build run` / `zig build test` |
-| F8 | anywhere | stop the running build (press again to kill) |
+| Ctrl+B, F7 | anywhere | `zig build` |
+| Ctrl+R, Ctrl+F7 | anywhere | `zig build run`; a running command is stopped first |
+| Ctrl+T | anywhere | `zig build test` |
+| F8 | anywhere | stop the running command (LiteIDE has no default key for Stop) |
 | F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
 | Ctrl+S | anywhere | save |
 | Ctrl+Q | anywhere | quit (press twice if there are unsaved changes) |
@@ -55,13 +58,22 @@ downloaded by `zig build`.
   files in read-only directories are overwritten in place instead.
 - **File tree:** shows hidden files; symlinks to folders behave as folders;
   names are escaped before they reach the terminal.
-- **Building:** `zig build` runs in the folder zedit was opened on, without
+- **Layout:** as in LiteIDE, the file tree takes the full height on the left
+  and the output panel sits under the editor.
+- **Building:** the output is cleared before each command, as in LiteIDE.
+  Build and Test refuse to start while a command runs; Build and Run stops it
+  first. `zig build` runs in the folder zedit was opened on, without
   blocking the editor. The open file is saved first. stdout and stderr share
   one pipe, so their order is kept; ANSI escape sequences are removed and
   carriage returns behave like in a terminal. Compiler locations
   (`file:line:col: error:`) can be opened from the output. A running program
-  can read typed input. Stopping signals the whole process group, so programs
-  started by `zig build run` stop too.
+  can read typed input. Stopping follows LiteIDE: SIGINT, then SIGTERM after
+  200 ms, then SIGKILL after another 100 ms, sent to the whole process group
+  so programs started by `zig build run` stop too.
+- **Syntax highlighting:** Zig, C and C++, with the categories and word lists
+  of LiteIDE's Kate definitions (keywords, types, builtins, numbers, strings
+  with escapes and format placeholders, comments with TODO/FIXME marks).
+  C block comments spanning lines are tracked incrementally.
 - **Colors:** truecolor, 16-color or none (`NO_COLOR`), chosen from what the
   terminal reports.
 
@@ -72,7 +84,7 @@ downloaded by `zig build`.
 - [ ] Multiple open files (tabs)
 - [ ] Undo / redo
 - [ ] Selection, copy, cut
-- [ ] Syntax highlighting
+- [x] Syntax highlighting (Zig, C, C++)
 - [ ] Search in file and in project
 - [ ] ZLS: diagnostics, completion, go to definition, outline
 - [ ] Refresh the file tree; detect files changed on disk

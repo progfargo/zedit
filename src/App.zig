@@ -3,10 +3,13 @@
 //!
 //!   ╭ Files ──╮╭ src/main.zig ─────────────╮
 //!   │         ││                           │
+//!   │         │╰───────────────────────────╯
+//!   │         │╭ Output ───────────────────╮
 //!   ╰─────────╯╰───────────────────────────╯
-//!   ╭ Output ──────────────────────────────╮
-//!   ╰──────────────────────────────────────╯
 //!    status bar
+//!
+//! As in LiteIDE, the side panel takes the full height and the output panel
+//! sits under the editor.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -40,6 +43,8 @@ should_quit: bool = false,
 quit_confirmation_pending: bool = false,
 
 build_command: BuildRunner.Command = .build,
+/// Started once the running command has stopped (LiteIDE's "killold").
+queued_command: ?BuildRunner.Command = null,
 build_started: std.Io.Timestamp = undefined,
 /// Scratch buffer for output collected from the runner.
 build_output: std.ArrayList(u8) = .empty,
@@ -111,8 +116,10 @@ fn dispatchKey(self: *App, key: Key) !void {
     self.quit_confirmation_pending = false;
 
     if (key.matches('s', .{ .ctrl = true })) return self.save();
-    if (key.matches('b', .{ .ctrl = true })) return self.startBuild(.build);
-    if (key.matches('r', .{ .ctrl = true })) return self.startBuild(.run);
+    // LiteIDE gosrc.xml: Build "Ctrl+B;F7", BuildAndRun "Ctrl+R;Ctrl+F7"
+    // (killold), Test "Ctrl+T". Stop has no default key there.
+    if (key.matches('b', .{ .ctrl = true }) or key.matches(Key.f7, .{})) return self.startBuild(.build);
+    if (key.matches('r', .{ .ctrl = true }) or key.matches(Key.f7, .{ .ctrl = true })) return self.startBuild(.run);
     if (key.matches('t', .{ .ctrl = true })) return self.startBuild(.@"test");
     if (key.matches(Key.f8, .{})) return self.stopBuild();
     if (key.matches(Key.f4, .{})) return self.jumpToProblem(true);
@@ -184,19 +191,30 @@ fn requestQuit(self: *App) void {
 // Building
 // ---------------------------------------------------------------------------
 
+/// Follows LiteIDE's LiteBuild::execBuildAction: the output is cleared
+/// first; if a command is running, `run` (BuildAndRun, killold) stops it and
+/// starts afterwards, the others refuse.
 fn startBuild(self: *App, command: BuildRunner.Command) !void {
+    self.output.clear();
     if (self.runner.running) {
-        self.output.print(.warning, "zig build is already running. Press F8 to stop it.", .{});
+        if (command != .run) {
+            self.output.print(.err, "A process is currently running.  Stop the current action first.", .{});
+            return;
+        }
+        self.output.print(.info, "Killing current process...", .{});
+        self.queued_command = command;
+        _ = try self.runner.stop();
         return;
     }
+    try self.launch(command);
+}
+
+fn launch(self: *App, command: BuildRunner.Command) !void {
     // Build what is on screen, not what was last saved.
     if (self.editor.modified and self.editor.path != null) try self.save();
 
-    const cwd = self.tree.root.path;
-    self.output.clear();
     self.output.print(.command, "$ {s}", .{commandLine(command)});
-
-    self.runner.start(command, cwd) catch |err| {
+    self.runner.start(command, self.tree.root.path) catch |err| {
         self.output.print(.err, "Could not start zig: {s}", .{@errorName(err)});
         return;
     };
@@ -205,12 +223,9 @@ fn startBuild(self: *App, command: BuildRunner.Command) !void {
     self.output.setInputEnabled(self.runner.stdin != null);
 }
 
-fn stopBuild(self: *App) void {
-    if (!self.runner.running) return;
-    self.runner.stop();
-    if (self.runner.stop_requests == 1) {
-        self.output.print(.warning, "Stopping... (press F8 again to kill)", .{});
-    }
+fn stopBuild(self: *App) !void {
+    self.queued_command = null;
+    if (try self.runner.stop()) self.output.print(.warning, "Stopping...", .{});
 }
 
 fn commandLine(command: BuildRunner.Command) []const u8 {
@@ -251,6 +266,11 @@ fn pollBuildOrFail(self: *App) !void {
             }
         },
         .wait_failed => |err| self.output.print(.err, "{s}: waiting for the process failed: {s}", .{ name, @errorName(err) }),
+    }
+
+    if (self.queued_command) |command| {
+        self.queued_command = null;
+        try self.launch(command);
     }
 }
 
@@ -305,26 +325,27 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     win.hideCursor();
 
     const status_height: u16 = 1;
-    const output_height: u16 = @min(12, win.height / 3);
-    const main_height: u16 = win.height -| (output_height + status_height);
+    const content_height: u16 = win.height -| status_height;
+    const output_height: u16 = @min(12, content_height / 3);
+    const editor_height: u16 = content_height -| output_height;
     const tree_width: u16 = @min(32, win.width / 4);
     const editor_width: u16 = win.width -| tree_width;
 
-    const tree_win = self.panel(win, 0, 0, tree_width, main_height, " Files ", .tree);
+    const tree_win = self.panel(win, 0, 0, tree_width, content_height, " Files ", .tree);
     self.tree.draw(tree_win, self.theme, self.focus == .tree);
 
     const editor_title = try std.fmt.allocPrint(arena, " {s}{s} ", .{
         self.editor.displayName(),
         if (self.editor.modified) " [+]" else "",
     });
-    const editor_win = self.panel(win, tree_width, 0, editor_width, main_height, try text_layout.sanitize(arena, editor_title), .editor);
+    const editor_win = self.panel(win, tree_width, 0, editor_width, editor_height, try text_layout.sanitize(arena, editor_title), .editor);
     try self.editor.draw(editor_win, arena, self.theme, self.focus == .editor);
 
     const output_title = if (self.runner.running)
         try std.fmt.allocPrint(arena, " Output: {s} (running, F8 stops) ", .{commandLine(self.build_command)})
     else
         " Output ";
-    const output_win = self.panel(win, 0, main_height, win.width, output_height, output_title, .output);
+    const output_win = self.panel(win, tree_width, editor_height, editor_width, output_height, output_title, .output);
     self.output.draw(output_win, self.theme, self.focus == .output);
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
@@ -359,8 +380,8 @@ fn drawStatusBar(self: *App, win: vaxis.Window, arena: Allocator) !void {
 
     // Longest hint list that fits.
     const hint_options = [_][]const u8{
-        "^B build  ^R run  ^T test  F8 stop  F4 next error  F6 panel  ^S save  ^Q quit ",
-        "^B build  ^R run  ^T test  F8 stop  F6 panel  ^S save  ^Q quit ",
+        "^B/F7 build  ^R build+run  ^T test  F8 stop  F4 next error  F6 panel  ^S save  ^Q quit ",
+        "^B build  ^R build+run  ^T test  F8 stop  F6 panel  ^S save  ^Q quit ",
         "^B/^R/^T build/run/test  F6 panel  ^Q quit ",
     };
     for (hint_options) |hints| {

@@ -96,4 +96,5 @@ test {
     _ = @import("Editor.zig");
     _ = @import("file_save.zig");
     _ = @import("diagnostics.zig");
+    _ = @import("syntax.zig");
 }
