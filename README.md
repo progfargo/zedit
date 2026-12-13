@@ -379,6 +379,23 @@ Keyboard.
 - **Terminal keys:** keys with Ctrl+Shift+letter, Ctrl+Tab and Ctrl+H need a
   terminal with the kitty keyboard protocol; other terminals send them as
   Ctrl+letter, Tab and Backspace.
+- **Mouse:** a press on a panel focuses it and acts at once. In the
+  editor a click places the cursor (Shift+click extends the selection),
+  a double click selects a word and a triple click the line with its line
+  ending; dragging extends by characters, words or lines, and a press on
+  the line numbers selects lines. Ctrl+click goes to the definition and
+  the wheel scrolls three lines (Alt+wheel scrolls sideways). Tabs switch
+  on a click and close on a middle click. Dragging a panel's border
+  resizes it. Menus, popups, dialogs, check boxes and lists take clicks;
+  a popup closes on a press outside it. To select text with the
+  terminal's own selection, hold Shift.
+- **Context menus:** the right button, Shift+F10 or the Menu key opens one
+  in the folder view (open, new file or folder, rename, move to the trash
+  or delete, copy, paste, copy path, reload and close a folder), in the
+  editor (cut, copy, paste, the Advanced and Goto submenus, comment, go to
+  definition) and on a tab (close this, others, left, right, all, the
+  same or other folders' files, copy the path). Delete and Move To Trash
+  ask first; Move To Trash appears when there is a trash folder.
 
 ## Differences from LiteIDE
 
@@ -391,8 +408,7 @@ Keyboard.
 - **Menus:** there are no Recent and Debug menus, and no items for windows,
   projects, printing, folding, case conversion, tab conversion, the Edit >
   Settings submenu, Quick Open's other modes, references, rename,
-  formatting or imports. Close Folder is in the File menu
-  instead of the folder view's context menu. A letter selects items by
+  formatting or imports. Close Folder is also in the File menu. A letter selects items by
   their first letter instead of an underlined one.
 - **Folders:** zedit starts empty instead of restoring the last session's
   folders and files.
@@ -453,6 +469,14 @@ Keyboard.
   `VisualWhitespace`, `RegionMarker` and `Error` are kept but not used,
   as zedit draws none of those; a missing `Extra` background is the
   text's instead of the window's.
+- **Mouse:** selected text cannot be dragged to move it, the middle button
+  does not paste the primary selection, Ctrl+wheel does not zoom, and
+  dragging past the editor's edge scrolls as the mouse moves rather than
+  on a timer. Ctrl does not underline the word under the pointer.
+- **Folder view:** there are no Open in New Window, file wizard, Open
+  With, Explore, Shell or Terminal items. Copy and Paste use zedit's own
+  file clipboard instead of the system's, so they do not reach other
+  programs.
 - **Watching files:** paths are checked every half second rather than
   reported by the system.
 

@@ -6,11 +6,18 @@
 //! Down between the items, Enter runs an item or opens a submenu, Escape
 //! goes back a level. A letter selects the next item that starts with it.
 //! Disabled items are skipped, as QMenu skips them.
+//!
+//! The mouse works as on QMenuBar: a click on a title pulls its menu down
+//! or up, moving over the titles switches menus while one is down, moving
+//! over the items selects them and opens submenus, and releasing the
+//! button on an item runs it. A click anywhere else closes the menus.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
 const Theme = @import("theme.zig").Theme;
 const Keymap = @import("Keymap.zig");
+const mouse = @import("mouse.zig");
+const menu_box = @import("menu_box.zig");
 const Key = vaxis.Key;
 
 const MenuBar = @This();
@@ -180,6 +187,10 @@ disabled: std.EnumSet(Command) = .empty,
 /// Items shown with a check mark; set like `disabled`.
 checked: std.EnumSet(Command) = .empty,
 keymap: *const Keymap = &Keymap.default,
+/// Where the bar and the boxes were drawn last.
+bar_rect: mouse.Rect = .{},
+menu_rect: ?mouse.Rect = null,
+submenu_rect: ?mouse.Rect = null,
 
 pub fn active(self: MenuBar) bool {
     return self.state != .closed;
@@ -386,6 +397,9 @@ fn titleWidth(menu: Menu) u16 {
 /// Draws the bar on `bar` (one row) and the pulled-down menus over
 /// `screen`.
 pub fn draw(self: *MenuBar, bar: vaxis.Window, screen: vaxis.Window, theme: Theme, arena: std.mem.Allocator) !void {
+    self.bar_rect = .of(bar);
+    self.menu_rect = null;
+    self.submenu_rect = null;
     bar.fill(.{ .style = theme.menu });
     for (menus, 0..) |menu, i| {
         const selected = self.state != .closed and i == self.menu;
@@ -412,15 +426,19 @@ pub fn draw(self: *MenuBar, bar: vaxis.Window, screen: vaxis.Window, theme: Them
     if (self.state != .open) return;
 
     const entries = menus[self.menu].entries;
-    const box = try self.drawBox(screen, entries, @as(i17, titleColumn(self.menu)) - 1, 0, self.item, theme, self.submenu_item == null, arena);
+    const rows = try self.boxRows(entries, arena);
+    const box = menu_box.draw(screen, rows, @as(i32, titleColumn(self.menu)) - 1, 0, self.item, self.submenu_item == null, theme);
+    self.menu_rect = box;
     if (self.submenu_item) |submenu_item| {
         const submenu = entries[self.item].submenu;
-        const width = try self.boxWidth(submenu.entries, arena);
+        const sub_rows = try self.boxRows(submenu.entries, arena);
+        const width = menu_box.width(sub_rows);
         // To the right of the menu, or to its left without room there.
-        var x: i17 = box.x + box.width - 1;
-        if (x + width > screen.width) x = box.x - width + 1;
+        const box_x = box.x - screen.x_off;
+        var x: i32 = box_x + box.width - 1;
+        if (x + width > screen.width) x = box_x - width + 1;
         // Its first item level with the item that opened it.
-        _ = try self.drawBox(screen, submenu.entries, x, box.y + @as(i17, @intCast(self.item)), submenu_item, theme, true, arena);
+        self.submenu_rect = menu_box.draw(screen, sub_rows, x, box.y - screen.y_off + @as(i32, @intCast(self.item)), submenu_item, true, theme);
     }
 }
 
@@ -431,81 +449,96 @@ fn shortcut(self: MenuBar, command: Command, arena: std.mem.Allocator) ![]const 
     return std.fmt.allocPrint(arena, "{f}", .{bindings[0]});
 }
 
-fn boxWidth(self: MenuBar, entries: []const Entry, arena: std.mem.Allocator) !u16 {
-    var labels: usize = 0;
-    var shortcuts: usize = 0;
-    for (entries) |entry| {
-        switch (entry) {
-            .action => |action| {
-                labels = @max(labels, vaxis.gwidth.gwidth(action.command.label(), .unicode));
-                shortcuts = @max(shortcuts, vaxis.gwidth.gwidth(try self.shortcut(action.command, arena), .unicode));
+fn boxRows(self: MenuBar, entries: []const Entry, arena: std.mem.Allocator) ![]menu_box.Row {
+    const rows = try arena.alloc(menu_box.Row, entries.len);
+    for (entries, rows) |entry, *row| {
+        row.* = switch (entry) {
+            .separator => .{ .separator = true },
+            .action => |action| .{
+                .label = action.command.label(),
+                .right = try self.shortcut(action.command, arena),
+                .enabled = self.selectable(entry),
+                .checked = self.checked.contains(action.command),
             },
-            .submenu => |submenu| labels = @max(labels, vaxis.gwidth.gwidth(submenu.label, .unicode) + 2),
-            .separator => {},
-        }
+            .submenu => |submenu| .{ .label = submenu.label, .right = "▸", .enabled = self.selectable(entry) },
+        };
     }
-    // Border, check mark column, label, gap, shortcut, margin, border.
-    const gap: usize = if (shortcuts > 0) 3 else 0;
-    return @intCast(1 + 2 + labels + gap + shortcuts + 1 + 1);
+    return rows;
 }
 
-const Box = struct { x: i17, y: i17, width: u16 };
+// ---------------------------------------------------------------------------
+// Mouse
+// ---------------------------------------------------------------------------
 
-fn drawBox(self: MenuBar, screen: vaxis.Window, entries: []const Entry, x_wanted: i17, y_wanted: i17, selected: usize, theme: Theme, focused: bool, arena: std.mem.Allocator) !Box {
-    const width = try self.boxWidth(entries, arena);
-    const height: u16 = @intCast(entries.len + 2);
-    var x = x_wanted;
-    if (x + width > screen.width) x = @as(i17, screen.width) - width;
-    if (x < 0) x = 0;
-    var y = y_wanted;
-    if (y + height > screen.height) y = @as(i17, screen.height) - height;
-    if (y < 0) y = 0;
-
-    const outer = screen.child(.{ .x_off = x, .y_off = y, .width = width, .height = height });
-    outer.fill(.{ .style = theme.menu });
-    const inner = screen.child(.{
-        .x_off = x,
-        .y_off = y,
-        .width = width,
-        .height = height,
-        .border = .{ .where = .all, .style = theme.menu },
-    });
-    for (entries, 0..) |entry, i| {
-        const row: u16 = @intCast(i);
-        switch (entry) {
-            .separator => {
-                var col: u16 = 0;
-                while (col < width) : (col += 1) {
-                    const grapheme = if (col == 0) "├" else if (col == width - 1) "┤" else "─";
-                    outer.writeCell(col, row + 1, .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = theme.menu });
-                }
-            },
-            .action, .submenu => {
-                const enabled = self.selectable(entry);
-                var style = if (!enabled) theme.menu_disabled else theme.menu;
-                if (i == selected and enabled) {
-                    style = if (focused) theme.menu_selected else theme.menu_open;
-                    inner.child(.{ .y_off = row, .height = 1 }).fill(.{ .style = style });
-                }
-                if (entry == .action and self.checked.contains(entry.action.command)) {
-                    _ = inner.printSegment(.{ .text = "✓", .style = style }, .{ .row_offset = row, .col_offset = 0, .wrap = .none });
-                }
-                _ = inner.printSegment(.{ .text = entry.label(), .style = style }, .{ .row_offset = row, .col_offset = 2, .wrap = .none });
-                const right: []const u8 = switch (entry) {
-                    .action => |action| try self.shortcut(action.command, arena),
-                    .submenu => "▸",
-                    .separator => unreachable,
-                };
-                const right_width: u16 = @intCast(vaxis.gwidth.gwidth(right, .unicode));
-                _ = inner.printSegment(.{ .text = right, .style = style }, .{
-                    .row_offset = row,
-                    .col_offset = inner.width -| right_width -| 1,
-                    .wrap = .none,
-                });
-            },
-        }
+/// The title under the event on the bar.
+fn titleAt(self: MenuBar, e: mouse.Event) ?usize {
+    if (!e.in(self.bar_rect)) return null;
+    const x = e.x(self.bar_rect);
+    for (menus, 0..) |menu, i| {
+        const col: i32 = titleColumn(i);
+        if (x >= col - 1 and x <= col + titleWidth(menu)) return i;
     }
-    return .{ .x = x, .y = y, .width = width };
+    return null;
+}
+
+/// Handles the event if it is the bar's: any event while a menu is active,
+/// else a press on the bar. Null if it is not.
+pub fn handleMouse(self: *MenuBar, e: mouse.Event) ?Result {
+    if (!self.active()) {
+        if (e.isPress(.left) and e.in(self.bar_rect)) {
+            if (self.titleAt(e)) |index| self.open(index);
+            return .none;
+        }
+        return null;
+    }
+    if (e.isWheel()) return .none;
+    if (self.titleAt(e)) |index| {
+        switch (e.kind) {
+            // QMenuBar: a click on the open menu's title closes it.
+            .press => if (e.button == .left) {
+                if (self.state == .open and index == self.menu) {
+                    self.close();
+                    return .close;
+                }
+                self.open(index);
+            },
+            .motion, .drag => if (self.state == .open and index != self.menu) self.open(index),
+            .release => {},
+        }
+        return .none;
+    }
+    if (self.state == .open) {
+        const entries = menus[self.menu].entries;
+        if (self.submenu_rect) |rect| if (menu_box.rowAt(rect, e)) |row| {
+            const sub_entries = entries[self.item].submenu.entries;
+            if (row < sub_entries.len) {
+                if (self.selectable(sub_entries[row])) self.submenu_item = row;
+                if (e.kind == .release and e.button == .left) return self.enter(sub_entries[row]);
+            }
+            return .none;
+        };
+        if (self.menu_rect) |rect| if (menu_box.rowAt(rect, e)) |row| {
+            if (row < entries.len and self.selectable(entries[row])) {
+                if (row != self.item or self.submenu_item == null) {
+                    self.item = row;
+                    self.submenu_item = null;
+                    // QMenu opens a submenu under the pointer.
+                    if (entries[row] == .submenu) _ = self.enter(entries[row]);
+                }
+                if (e.kind == .release and e.button == .left and entries[row] == .action) return self.enter(entries[row]);
+            }
+            return .none;
+        };
+        if (self.menu_rect) |rect| if (e.in(rect)) return .none;
+        if (self.submenu_rect) |rect| if (e.in(rect)) return .none;
+    }
+    // A press outside closes the menus and goes nowhere else, as a Qt
+    // popup takes it.
+    if (e.kind == .press) {
+        self.close();
+        return .close;
+    }
+    return .none;
 }
 
 // ---------------------------------------------------------------------------

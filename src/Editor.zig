@@ -16,6 +16,7 @@ const UndoStack = @import("UndoStack.zig");
 const search = @import("search.zig");
 const Keymap = @import("Keymap.zig");
 const Settings = @import("Settings.zig");
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -140,6 +141,13 @@ diagnostics: std.ArrayList(Diagnostic) = .empty,
 change_line: std.ArrayList(u8) = .empty,
 /// Where the text area was drawn last, in screen cells, for popups.
 text_area: ?struct { x: i17, y: i17, width: u16, height: u16 } = null,
+/// The line number area's width in the last drawing.
+gutter_width: u16 = 0,
+/// What a drag with the left button extends, set by the press.
+mouse_mode: MouseMode = .none,
+/// The word or line the press selected, which a drag extends from.
+mouse_anchor: Range = .{ .start = 0, .end = 0 },
+mouse_dragged: bool = false,
 
 /// A navigate mark of LiteIDE's: a line with an error or a warning.
 pub const Diagnostic = struct {
@@ -1553,6 +1561,182 @@ pub fn takeNavigationState(self: *Editor) ?ViewState {
     return self.nav_state;
 }
 
+// ---------------------------------------------------------------------------
+// The mouse (QPlainTextEdit and LiteEditorWidgetBase)
+// ---------------------------------------------------------------------------
+
+const MouseMode = enum { none, character, word, line };
+
+pub const MouseAction = enum {
+    none,
+    /// A right click; the cursor is where the menu is for.
+    context_menu,
+    /// Ctrl+click (LiteEditorWidgetBase::mouseReleaseEvent's openLink).
+    go_to_definition,
+};
+
+/// The cursor position under the event. Outside the text area it is
+/// clamped, one line or column past the edge so a drag scrolls.
+fn positionAt(self: *Editor, e: mouse.Event) !Pos {
+    const area = self.text_area orelse return self.cursorPos();
+    const y = e.row - area.y;
+    const last = self.rope.lineCount() - 1;
+    const row = if (y < 0)
+        self.scroll_row -| 1
+    else if (y >= area.height)
+        @min(last, self.scroll_row + area.height)
+    else
+        @min(last, self.scroll_row + @as(usize, @intCast(y)));
+    const x = e.col - area.x;
+    const column = if (x < 0)
+        self.scroll_column -| 1
+    else if (x >= area.width)
+        self.scroll_column + area.width
+    else
+        self.scroll_column + @as(usize, @intCast(x));
+    const line = try self.loadLine(row);
+    return .{ .row = row, .col = text_layout.cursorAtColumn(line, column, self.width_method) };
+}
+
+/// Whether the event is over the text or the line numbers.
+pub fn containsMouse(self: Editor, e: mouse.Event) bool {
+    const area = self.text_area orelse return false;
+    const rect: mouse.Rect = .{ .x = area.x - self.gutter_width, .y = area.y, .width = area.width + self.gutter_width, .height = area.height };
+    return e.in(rect);
+}
+
+fn inGutter(self: Editor, e: mouse.Event) bool {
+    const area = self.text_area orelse return false;
+    return e.col < area.x and e.col >= area.x - self.gutter_width;
+}
+
+/// The whole line `row` with its line ending, as LiteIDE's line number
+/// area and a triple click select it.
+fn wholeLine(self: Editor, row: usize) Range {
+    const end = if (row + 1 < self.rope.lineCount()) self.rope.lineStart(row + 1) else self.rope.len();
+    return .{ .start = self.rope.lineStart(row), .end = end };
+}
+
+fn wordRange(self: *Editor, pos: Pos) !Range {
+    const line = try self.loadLine(pos.row);
+    const word = wordUnderCursor(line, pos.col);
+    const start = self.rope.lineStart(pos.row);
+    return .{ .start = start + word.start, .end = start + word.end };
+}
+
+/// `dragging` is set for the moves and the release that follow a press in
+/// the editor, wherever they happen.
+pub fn handleMouse(self: *Editor, e: mouse.Event, dragging: bool) !MouseAction {
+    if (e.isWheel()) {
+        const lines = e.wheelLines();
+        // QAbstractScrollArea: Alt turns the wheel horizontal.
+        if (e.button == .wheel_left or e.button == .wheel_right or (e.alt and lines != 0)) {
+            const left = e.button == .wheel_left or lines < 0;
+            self.scroll_column = if (left) self.scroll_column -| mouse.wheel_lines else self.scroll_column + mouse.wheel_lines;
+            self.follow_cursor = false;
+        } else if (lines != 0) {
+            self.scrollBy(lines);
+        }
+        return .none;
+    }
+    switch (e.kind) {
+        .press => return self.mousePress(e),
+        .drag => if (dragging and self.mouse_mode != .none) {
+            self.mouse_dragged = true;
+            try self.extendSelectionTo(try self.positionAt(e));
+        },
+        .release => if (dragging) {
+            const mode = self.mouse_mode;
+            self.mouse_mode = .none;
+            if (e.button == .left and e.ctrl and !e.shift and !self.mouse_dragged and mode == .character) return .go_to_definition;
+        },
+        .motion => {},
+    }
+    return .none;
+}
+
+fn mousePress(self: *Editor, e: mouse.Event) !MouseAction {
+    self.startKey();
+    self.follow_cursor = true;
+    self.goal_column = null;
+    self.mouse_dragged = false;
+    const pos = try self.positionAt(e);
+    const offset = self.offsetOf(pos);
+    switch (e.button) {
+        .left => {},
+        // LiteEditorWidgetBase::mousePressEvent: a right click outside the
+        // selection moves the cursor there.
+        .right => {
+            const range = self.selection();
+            if (range == null or offset < range.?.start or offset > range.?.end) {
+                self.anchor = null;
+                self.setCursor(offset);
+            }
+            return .context_menu;
+        },
+        else => return .none,
+    }
+    if (self.inGutter(e)) {
+        // extraAreaMouseEvent: the line, extended by lines while dragging.
+        self.mouse_mode = .line;
+        self.mouse_anchor = self.wholeLine(pos.row);
+        self.select(self.mouse_anchor.start, self.mouse_anchor.end);
+        return .none;
+    }
+    switch (e.clicks) {
+        1 => {
+            self.mouse_mode = .character;
+            if (e.shift) {
+                if (self.anchor == null) self.anchor = self.cursorPos();
+            } else {
+                self.anchor = null;
+            }
+            self.row = pos.row;
+            self.col = pos.col;
+            self.mouse_anchor = .{ .start = self.offsetOf(self.anchor orelse pos), .end = offset };
+        },
+        2 => {
+            self.mouse_mode = .word;
+            self.mouse_anchor = try self.wordRange(pos);
+            self.select(self.mouse_anchor.start, self.mouse_anchor.end);
+        },
+        else => {
+            self.mouse_mode = .line;
+            self.mouse_anchor = self.wholeLine(pos.row);
+            self.select(self.mouse_anchor.start, self.mouse_anchor.end);
+        },
+    }
+    return .none;
+}
+
+/// QWidgetTextControl's drag: by characters, words or lines, from the
+/// text the press selected.
+fn extendSelectionTo(self: *Editor, pos: Pos) !void {
+    self.follow_cursor = true;
+    self.goal_column = null;
+    const offset = self.offsetOf(pos);
+    switch (self.mouse_mode) {
+        .none => {},
+        .character => self.select(self.mouse_anchor.start, offset),
+        .word => {
+            const word = try self.wordRange(pos);
+            if (offset < self.mouse_anchor.start) {
+                self.select(self.mouse_anchor.end, word.start);
+            } else {
+                self.select(self.mouse_anchor.start, @max(self.mouse_anchor.end, word.end));
+            }
+        },
+        .line => {
+            const line = self.wholeLine(pos.row);
+            if (line.start < self.mouse_anchor.start) {
+                self.select(self.mouse_anchor.end, line.start);
+            } else {
+                self.select(self.mouse_anchor.start, line.end);
+            }
+        },
+    }
+}
+
 pub fn lineCount(self: Editor) usize {
     return self.rope.lineCount();
 }
@@ -2685,6 +2869,7 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
     if (win.width <= gutter_width or win.height == 0) return;
     const text_width = win.width - gutter_width;
     self.view_height = win.height;
+    self.gutter_width = gutter_width;
     self.text_area = .{ .x = win.x_off + gutter_width, .y = win.y_off, .width = text_width, .height = win.height };
 
     const cursor_line = try self.loadLine(self.row);
@@ -2908,6 +3093,105 @@ fn editorWithText(text: []const u8) !Editor {
     editor.line_ending = detectLineEnding(editor.rope);
     editor.width_method = .unicode;
     return editor;
+}
+
+fn mouseEvent(col: i32, row: i32, kind: mouse.Kind, clicks: u8) mouse.Event {
+    return .{ .col = col, .row = row, .button = .left, .kind = kind, .clicks = clicks };
+}
+
+test "the mouse places the cursor and selects by characters, words and lines" {
+    var editor = try editorWithText("one two three\nfour\tfive\nsix");
+    defer editor.deinit();
+    // Text at column 12 of the screen, after a 2-column gutter.
+    editor.text_area = .{ .x = 12, .y = 3, .width = 30, .height = 5 };
+    editor.gutter_width = 2;
+
+    // A click on the right half of a character lands after it.
+    _ = try editor.handleMouse(mouseEvent(14, 3, .press, 1), false);
+    try expectCursor(&editor, 0, 2);
+    _ = try editor.handleMouse(mouseEvent(14, 3, .release, 1), true);
+    // A tab is one character as wide as its columns.
+    _ = try editor.handleMouse(mouseEvent(18, 4, .press, 1), false);
+    try expectCursor(&editor, 1, 5);
+    _ = try editor.handleMouse(mouseEvent(17, 4, .press, 1), false);
+    try expectCursor(&editor, 1, 4);
+
+    // Dragging by characters, then past the last line.
+    _ = try editor.handleMouse(mouseEvent(16, 3, .press, 1), false);
+    _ = try editor.handleMouse(mouseEvent(13, 4, .drag, 1), true);
+    try expectSelection(&editor, 4, 15);
+    _ = try editor.handleMouse(mouseEvent(40, 9, .drag, 1), true);
+    try expectSelection(&editor, 4, 27);
+    _ = try editor.handleMouse(mouseEvent(40, 9, .release, 1), true);
+
+    // A double click selects a word, and dragging extends by words.
+    _ = try editor.handleMouse(mouseEvent(17, 3, .press, 2), false);
+    try expectSelection(&editor, 4, 7);
+    _ = try editor.handleMouse(mouseEvent(21, 3, .drag, 2), true);
+    try expectSelection(&editor, 4, 13);
+    _ = try editor.handleMouse(mouseEvent(12, 3, .drag, 2), true);
+    try testing.expectEqual(@as(usize, 0), editor.offsetOf(editor.cursorPos()));
+    try expectSelection(&editor, 0, 7);
+
+    // A triple click, and a press on the line numbers, select the line
+    // with its line ending.
+    _ = try editor.handleMouse(mouseEvent(13, 4, .press, 3), false);
+    try expectSelection(&editor, 14, 24);
+    _ = try editor.handleMouse(mouseEvent(10, 3, .press, 1), false);
+    try expectSelection(&editor, 0, 14);
+    _ = try editor.handleMouse(mouseEvent(10, 5, .drag, 1), true);
+    try expectSelection(&editor, 0, 27);
+
+    // Shift extends from the cursor.
+    _ = try editor.handleMouse(mouseEvent(12, 3, .press, 1), false);
+    _ = try editor.handleMouse(mouseEvent(12, 3, .release, 1), true);
+    var shifted = mouseEvent(15, 3, .press, 1);
+    shifted.shift = true;
+    _ = try editor.handleMouse(shifted, false);
+    try expectSelection(&editor, 0, 3);
+}
+
+test "right press, ctrl+click and the wheel" {
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    for (0..40) |i| try text.print(testing.allocator, "line {d}\n", .{i});
+    var editor = try editorWithText(text.items);
+    defer editor.deinit();
+    editor.text_area = .{ .x = 2, .y = 0, .width = 20, .height = 10 };
+    editor.gutter_width = 2;
+
+    // A right press inside the selection keeps it.
+    editor.select(0, 4);
+    var right = mouseEvent(3, 0, .press, 1);
+    right.button = .right;
+    try testing.expectEqual(MouseAction.context_menu, try editor.handleMouse(right, false));
+    try expectSelection(&editor, 0, 4);
+    // Outside it the cursor moves there.
+    right.row = 2;
+    try testing.expectEqual(MouseAction.context_menu, try editor.handleMouse(right, false));
+    try testing.expect(editor.selection() == null);
+    try expectCursor(&editor, 2, 1);
+
+    // Ctrl+click asks for the definition; not after a drag.
+    var ctrl = mouseEvent(4, 1, .press, 1);
+    ctrl.ctrl = true;
+    _ = try editor.handleMouse(ctrl, false);
+    ctrl.kind = .release;
+    try testing.expectEqual(MouseAction.go_to_definition, try editor.handleMouse(ctrl, true));
+    ctrl.kind = .press;
+    _ = try editor.handleMouse(ctrl, false);
+    ctrl.kind = .drag;
+    ctrl.col = 6;
+    _ = try editor.handleMouse(ctrl, true);
+    ctrl.kind = .release;
+    try testing.expectEqual(MouseAction.none, try editor.handleMouse(ctrl, true));
+
+    // The wheel scrolls three lines without moving the cursor.
+    var wheel = mouseEvent(4, 1, .press, 1);
+    wheel.button = .wheel_down;
+    _ = try editor.handleMouse(wheel, false);
+    try testing.expectEqual(@as(usize, 3), editor.scroll_row);
+    try expectCursor(&editor, 1, 4);
 }
 
 test "typing, newline with auto-indent, and backspace" {

@@ -37,6 +37,7 @@ const search = @import("search.zig");
 const LspClient = @import("LspClient.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -84,6 +85,15 @@ symbol_rows: std.ArrayList(usize) = .empty,
 /// An index into `symbols`.
 selected_symbol: ?usize = null,
 width_method: text_layout.WidthMethod = .wcwidth,
+/// False after the wheel scrolled the selection out of view.
+follow_selection: bool = true,
+/// Where the popup and its list were drawn last, and the row or field the
+/// left button went down on.
+box_rect: mouse.Rect = .{},
+list_rect: mouse.Rect = .{},
+pressed: ?Pressed = null,
+
+const Pressed = union(enum) { input, row: usize };
 
 pub const Filter = enum { files, lines, symbols };
 
@@ -519,7 +529,103 @@ pub fn poll(self: *QuickOpen) !void {
     }
 }
 
+pub fn containsMouse(self: QuickOpen, e: mouse.Event) bool {
+    return e.in(self.box_rect);
+}
+
+/// The popup (Qt::Popup) closes on a press outside it. In the list a
+/// press selects a row and a click (the release on the same row) acts as
+/// Enter does on it: QuickOpenWidget's clicked and activated both reach
+/// QuickOpenManager::selected. A click on a symbol's arrow opens or
+/// closes it.
+pub fn handleMouse(self: *QuickOpen, e: mouse.Event) !Action {
+    if (e.isWheel()) {
+        if (!e.in(self.list_rect)) return .none;
+        const count = switch (self.filter) {
+            .lines => 0,
+            .files => self.rows.items.len,
+            .symbols => self.symbol_rows.items.len,
+        };
+        const target = @as(isize, @intCast(self.scroll)) + e.wheelLines();
+        self.scroll = @min(count -| self.list_rect.height, @as(usize, @intCast(@max(0, target))));
+        self.follow_selection = false;
+        return .none;
+    }
+    switch (e.kind) {
+        .press => {
+            self.pressed = null;
+            if (!self.containsMouse(e)) return .close;
+            if (e.button != .left) return .none;
+            if (self.input.mousePress(e)) {
+                self.pressed = .input;
+                return .none;
+            }
+            const row = self.rowAt(e) orelse return .none;
+            self.pressed = .{ .row = row };
+            return self.selectRow(row, e);
+        },
+        .drag => if (self.pressed) |pressed| switch (pressed) {
+            .input => self.input.mouseDrag(e),
+            .row => if (self.rowAt(e)) |row| {
+                self.pressed = .{ .row = row };
+                return self.selectRow(row, null);
+            },
+        },
+        .release => {
+            const pressed = self.pressed orelse return .none;
+            self.pressed = null;
+            switch (pressed) {
+                .input => {},
+                .row => |row| if (self.rowAt(e) == row) return self.handleKey(.{ .codepoint = Key.enter }),
+            }
+        },
+        .motion => {},
+    }
+    return .none;
+}
+
+/// The list row under the event.
+fn rowAt(self: QuickOpen, e: mouse.Event) ?usize {
+    if (!e.in(self.list_rect)) return null;
+    const y: usize = @intCast(e.y(self.list_rect));
+    const row = switch (self.filter) {
+        .lines => y,
+        .files, .symbols => self.scroll + y,
+    };
+    const count = switch (self.filter) {
+        .lines => @as(usize, if (self.validLine() != null) 1 else 0),
+        .files => self.rows.items.len,
+        .symbols => self.symbol_rows.items.len,
+    };
+    return if (row < count) row else null;
+}
+
+/// Makes `row` the current row; `press` is the press on it, if any, which
+/// opens or closes a symbol when on its arrow.
+fn selectRow(self: *QuickOpen, row: usize, press: ?mouse.Event) !Action {
+    self.follow_selection = true;
+    switch (self.filter) {
+        .lines => {},
+        .files => self.selected = row,
+        .symbols => {
+            const index = self.symbol_rows.items[row];
+            const symbol = &self.symbols.items[index];
+            if (press) |e| if (self.hasShownChildren(index) and e.x(self.list_rect) == symbol.depth * 2) {
+                symbol.expanded = !symbol.expanded;
+                self.pressed = null;
+                try self.updateSymbolRows();
+            };
+            if (self.selected_symbol != index) {
+                self.selected_symbol = index;
+                return .{ .preview_symbol = symbol.position };
+            }
+        },
+    }
+    return .none;
+}
+
 pub fn handleKey(self: *QuickOpen, key: Key) !Action {
+    self.follow_selection = true;
     if (key.matches(Key.escape, .{})) return .close;
     if (key.codepoint == Key.enter or key.codepoint == Key.kp_enter) {
         switch (self.filter) {
@@ -604,8 +710,10 @@ pub fn draw(self: *QuickOpen, area: vaxis.Window, theme: Theme, arena: Allocator
         .border = .{ .where = .all, .style = theme.border_focused },
     });
     box.clear();
+    self.box_rect = .{ .x = box.x_off - 1, .y = box.y_off - 1, .width = width, .height = height };
     self.input.draw(box.child(.{ .height = 1 }), theme, true);
     const list = box.child(.{ .y_off = 1, .height = box.height -| 1 });
+    self.list_rect = .of(list);
     switch (self.filter) {
         .lines => {
             const row = list.child(.{ .height = 1 });
@@ -631,7 +739,7 @@ fn drawSymbols(self: *QuickOpen, list: vaxis.Window, theme: Theme, arena: Alloca
     const height: usize = list.height;
     if (height == 0) return;
     const rows = self.symbol_rows.items;
-    if (self.selected_symbol) |selected| if (std.mem.indexOfScalar(usize, rows, selected)) |row| {
+    if (self.selected_symbol) |selected| if (self.follow_selection) if (std.mem.indexOfScalar(usize, rows, selected)) |row| {
         if (row < self.scroll) self.scroll = row;
         if (row >= self.scroll + height) self.scroll = row - height + 1;
     };
@@ -663,10 +771,10 @@ fn drawFiles(self: *QuickOpen, list: vaxis.Window, theme: Theme, arena: Allocato
     }
     const height: usize = list.height;
     if (height == 0) return;
-    if (self.selected) |row| {
+    if (self.selected) |row| if (self.follow_selection) {
         if (row < self.scroll) self.scroll = row;
         if (row >= self.scroll + height) self.scroll = row - height + 1;
-    }
+    };
     self.scroll = @min(self.scroll, self.rows.items.len -| height);
     const end = @min(self.rows.items.len, self.scroll + height);
 

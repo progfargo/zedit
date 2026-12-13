@@ -19,6 +19,7 @@ pub const std_options: std.Options = .{
 
 const Event = union(enum) {
     key_press: vaxis.Key,
+    mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
     /// Allocated with the paste allocator; freed after handling.
     paste: []const u8,
@@ -41,6 +42,8 @@ pub fn main(init: std.process.Init) !void {
     var app = try App.init(gpa, io);
     defer app.deinit();
     app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
+    app.data_home = init.environ_map.get("XDG_DATA_HOME");
+    app.tz_env = init.environ_map.get("TZ");
     try app.loadSettings(init.environ_map.get("XDG_CONFIG_HOME"), if (app.home_dir.len > 0) app.home_dir else null);
     // Reported once the terminal is back to normal.
     var settings_error: ?anyerror = null;
@@ -83,6 +86,7 @@ pub fn main(init: std.process.Init) !void {
     app.path_prompt.setClipboard(&app.clipboard);
     app.build_menu.setClipboard(&app.clipboard);
     app.options_dialog.setClipboard(&app.clipboard);
+    app.input_dialog.setClipboard(&app.clipboard);
     defer app.shutdown();
     app.afterEvent();
 
@@ -92,6 +96,8 @@ pub fn main(init: std.process.Init) !void {
     // Pastes arrive as one event, so newlines in them are not Enter presses.
     vx.setPasteAllocator(gpa);
     try vx.setBracketedPaste(tty.writer(), true);
+    // Clicks, drags and the wheel; terminals select text with Shift held.
+    try vx.setMouseMode(tty.writer(), true);
 
     app.setBaseTheme(Theme.select(vx.caps));
     app.configureEditors(&app.clipboard, vx.caps.unicode);
@@ -102,6 +108,7 @@ pub fn main(init: std.process.Init) !void {
     app.quick_open.width_method = vx.caps.unicode;
     app.path_prompt.input.width_method = vx.caps.unicode;
     app.options_dialog.input.width_method = vx.caps.unicode;
+    app.input_dialog.input.width_method = vx.caps.unicode;
     app.search_panel.setWidthMethod(vx.caps.unicode);
 
     var frame_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -110,6 +117,7 @@ pub fn main(init: std.process.Init) !void {
     while (!app.should_quit) {
         switch (try loop.nextEvent()) {
             .key_press => |key| app.handleKey(key),
+            .mouse => |m| if (!app.handleMouse(m)) continue,
             .winsize => |size| try vx.resize(gpa, tty.writer(), size),
             .paste => |text| {
                 defer gpa.free(text);
@@ -148,6 +156,11 @@ test {
     _ = @import("search.zig");
     _ = @import("lsp_text.zig");
     _ = @import("ColorScheme.zig");
+    _ = @import("mouse.zig");
+    _ = @import("ContextMenu.zig");
+    _ = @import("FileOps.zig");
+    _ = @import("InputDialog.zig");
+    _ = @import("menu_box.zig");
     _ = @import("BuildMenu.zig");
     _ = @import("LspClient.zig");
     _ = @import("Completion.zig");

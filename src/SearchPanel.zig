@@ -16,6 +16,7 @@ const Clipboard = @import("Clipboard.zig");
 const FileSearch = @import("FileSearch.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -57,6 +58,16 @@ selected: usize = 0,
 scroll: usize = 0,
 view_height: usize = 1,
 width_method: text_layout.WidthMethod = .wcwidth,
+/// False after the wheel scrolled the selection out of view.
+follow_selection: bool = true,
+/// The form's check boxes and the result rows as drawn last, and what the
+/// left button went down on.
+hits: mouse.Hits(Check, 8) = .{},
+list_rect: mouse.Rect = .{},
+pressed: ?Pressed = null,
+
+const Check = enum { word, case, regex, sub_dirs, auto_switch };
+const Pressed = union(enum) { field, check: Check };
 
 pub const Mode = enum { form, results };
 pub const Field = enum { text, dir, filter };
@@ -231,6 +242,77 @@ pub fn handleKey(self: *SearchPanel, key: Key) !Action {
     };
 }
 
+/// A press, a drag or a release in the panel (or after a press in it).
+pub fn handleMouse(self: *SearchPanel, e: mouse.Event) !Action {
+    return switch (self.mode) {
+        .form => self.formMouse(e),
+        .results => self.resultsMouse(e),
+    };
+}
+
+fn formMouse(self: *SearchPanel, e: mouse.Event) !Action {
+    switch (e.kind) {
+        .press => {
+            if (e.button != .left) return .none;
+            self.pressed = null;
+            const fields = [_]struct { *LineEdit, Field }{ .{ &self.text_field, .text }, .{ &self.dir_field, .dir }, .{ &self.filter_field, .filter } };
+            for (fields) |f| {
+                if (f[0].mousePress(e)) {
+                    self.field = f[1];
+                    self.pressed = .field;
+                    return .none;
+                }
+            }
+            if (self.hits.at(e)) |check| self.pressed = .{ .check = check };
+        },
+        .drag => if (self.pressed) |pressed| if (pressed == .field) self.focusedField().mouseDrag(e),
+        .release => {
+            const pressed = self.pressed orelse return .none;
+            self.pressed = null;
+            switch (pressed) {
+                .field => {},
+                .check => |check| if (self.hits.at(e) == check) return toggle(switch (check) {
+                    .word => &self.match_word,
+                    .case => &self.match_case,
+                    .regex => &self.regex,
+                    .sub_dirs => &self.sub_dirs,
+                    .auto_switch => &self.auto_switch,
+                }),
+            }
+        },
+        .motion => {},
+    }
+    return .none;
+}
+
+/// SearchResultTreeView: a click selects a row, a click on a file's arrow
+/// or a double click on it opens or closes it, a double click on a match
+/// opens it, and the wheel scrolls.
+fn resultsMouse(self: *SearchPanel, e: mouse.Event) !Action {
+    const count = self.rowCount();
+    if (e.isWheel()) {
+        const lines = e.wheelLines();
+        const target = @as(isize, @intCast(self.scroll)) + lines;
+        self.scroll = @min(count -| self.view_height, @as(usize, @intCast(@max(0, target))));
+        self.follow_selection = false;
+        return .none;
+    }
+    if (e.kind != .press and e.kind != .drag) return .none;
+    if (e.button != .left or !e.in(self.list_rect)) return .none;
+    const index = self.scroll + @as(usize, @intCast(e.y(self.list_rect)));
+    if (index >= count) return .none;
+    self.selected = index;
+    self.follow_selection = true;
+    if (e.kind != .press) return .none;
+    switch (self.rowAt(index).?) {
+        .file => |i| if (e.clicks == 2 or e.x(self.list_rect) == 0) {
+            self.files.items[i].expanded = !self.files.items[i].expanded;
+        },
+        .match => |m| if (e.clicks == 2) return .{ .open = m },
+    }
+    return .none;
+}
+
 pub fn paste(self: *SearchPanel, text: []const u8) !void {
     if (self.mode == .form) _ = try self.focusedField().insert(text);
 }
@@ -357,6 +439,7 @@ fn resultsKey(self: *SearchPanel, key: Key) !Action {
     }
     const count = self.rowCount();
     if (count == 0) return .none;
+    self.follow_selection = true;
     const page = @max(self.view_height, 2) - 1;
     if (key.matches(Key.up, .{})) {
         self.selected -|= 1;
@@ -429,7 +512,8 @@ fn drawForm(self: *SearchPanel, win: vaxis.Window, theme: Theme, focused: bool) 
         .{ .on = self.auto_switch, .label = "Auto switch Alt+U" },
     };
     var col: u16 = 0;
-    for (checks) |c| {
+    self.hits.clear();
+    for (checks, std.enums.values(Check)) |c, id| {
         const needed = c.label.len + 6;
         if (col > 0 and col + needed > win.width) {
             row += 1;
@@ -438,6 +522,7 @@ fn drawForm(self: *SearchPanel, win: vaxis.Window, theme: Theme, focused: bool) 
         }
         const res = win.printSegment(.{ .text = if (c.on) "[x] " else "[ ] " }, .{ .row_offset = row, .col_offset = col, .wrap = .none });
         const res2 = win.printSegment(.{ .text = c.label }, .{ .row_offset = row, .col_offset = res.col, .wrap = .none });
+        self.hits.add(.{ .x = win.x_off + col, .y = win.y_off + row, .width = res2.col -| col, .height = 1 }, id);
         col = res2.col + 2;
     }
     row += 1;
@@ -470,11 +555,15 @@ fn drawResults(self: *SearchPanel, win: vaxis.Window, theme: Theme, focused: boo
 
     const list_height: usize = win.height - 1;
     self.view_height = list_height;
+    self.list_rect = .of(win.child(.{ .y_off = 1 }));
     const count = self.rowCount();
     if (count == 0 or list_height == 0) return;
     if (self.selected >= count) self.selected = count - 1;
-    if (self.selected < self.scroll) self.scroll = self.selected;
-    if (self.selected >= self.scroll + list_height) self.scroll = self.selected - list_height + 1;
+    if (self.follow_selection) {
+        if (self.selected < self.scroll) self.scroll = self.selected;
+        if (self.selected >= self.scroll + list_height) self.scroll = self.selected - list_height + 1;
+    }
+    self.scroll = @min(self.scroll, count -| list_height);
 
     var screen_row: usize = 0;
     while (screen_row < list_height) : (screen_row += 1) {

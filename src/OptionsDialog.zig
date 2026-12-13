@@ -16,6 +16,7 @@ const Keymap = @import("Keymap.zig");
 const Settings = @import("Settings.zig");
 const Clipboard = @import("Clipboard.zig");
 const text_layout = @import("text_layout.zig");
+const mouse = @import("mouse.zig");
 const Key = vaxis.Key;
 const Allocator = std.mem.Allocator;
 
@@ -111,6 +112,15 @@ page_height: usize = 10,
 scheme_ids: [][]u8 = &.{},
 /// Why schemes do not apply in this terminal, if they do not.
 scheme_note: ?[]const u8 = null,
+/// False after the wheel scrolled the selected row out of view.
+follow_row: bool = true,
+/// Where the parts were drawn last, and what the left button went down on.
+pages_rect: mouse.Rect = .{},
+rows_rect: mouse.Rect = .{},
+button_hits: mouse.Hits(Button, 8) = .{},
+pressed: ?Pressed = null,
+
+const Pressed = union(enum) { input, row: usize, button: Button };
 
 pub fn init(allocator: Allocator) OptionsDialog {
     return .{ .allocator = allocator, .input = .init(allocator) };
@@ -261,6 +271,7 @@ fn setMessage(self: *OptionsDialog, is_error: bool, comptime format: []const u8,
 }
 
 pub fn handleKey(self: *OptionsDialog, key: Key) !Result {
+    self.follow_row = true;
     if (self.editing) return self.editKey(key);
     if (key.matches(Key.escape, .{})) return .close;
     if (key.matches(Key.tab, .{})) {
@@ -307,6 +318,85 @@ pub fn handleKey(self: *OptionsDialog, key: Key) !Result {
         },
     }
     return .none;
+}
+
+/// The dialog is modal: events outside it do nothing. A click on a check
+/// box or a color scheme changes it, on a number starts editing it, a
+/// double click on a command edits its keys, and the buttons are clicked
+/// on release, as QPushButton is.
+pub fn handleMouse(self: *OptionsDialog, e: mouse.Event) !Result {
+    if (e.isWheel()) {
+        if (!e.in(self.rows_rect)) return .none;
+        const lines = e.wheelLines();
+        const target = @as(isize, @intCast(self.top)) + lines;
+        self.top = @min(self.rowCount() -| self.rows_rect.height, @as(usize, @intCast(@max(0, target))));
+        self.follow_row = false;
+        return .none;
+    }
+    switch (e.kind) {
+        .press => {
+            self.pressed = null;
+            if (e.button != .left) return .none;
+            if (self.editing) {
+                if (self.input.mousePress(e)) {
+                    self.pressed = .input;
+                    return .none;
+                }
+                // Leaving the field keeps its text, as a focus change
+                // commits a QSpinBox or the shortcut editor.
+                try self.finishEdit();
+                if (self.editing) return .none;
+            }
+            if (e.in(self.pages_rect)) {
+                const index: usize = @intCast(e.y(self.pages_rect));
+                const pages = std.enums.values(Page);
+                if (index < pages.len) {
+                    if (pages[index] != self.page) self.switchPage(pages[index]);
+                    self.region = .pages;
+                }
+                return .none;
+            }
+            if (self.rowAt(e)) |index| {
+                self.region = .content;
+                self.row = index;
+                self.follow_row = true;
+                self.pressed = .{ .row = index };
+                if (self.page == .keyboard and e.clicks == 2) try self.activate(false);
+                return .none;
+            }
+            if (self.button_hits.at(e)) |button| {
+                self.region = .buttons;
+                self.button = button;
+                self.pressed = .{ .button = button };
+            }
+        },
+        .drag => if (self.pressed) |pressed| switch (pressed) {
+            .input => self.input.mouseDrag(e),
+            .row => if (self.rowAt(e)) |index| {
+                self.row = index;
+                self.pressed = .{ .row = index };
+            },
+            .button => {},
+        },
+        .release => {
+            const pressed = self.pressed orelse return .none;
+            self.pressed = null;
+            switch (pressed) {
+                .input => {},
+                .row => |index| if (self.page != .keyboard and self.rowAt(e) == index) try self.activate(false),
+                .button => |button| if (self.button_hits.at(e) == button) return self.press(button),
+            }
+        },
+        .motion => {},
+    }
+    return .none;
+}
+
+/// The selectable row under the event.
+fn rowAt(self: *OptionsDialog, e: mouse.Event) ?usize {
+    if (!e.in(self.rows_rect)) return null;
+    const index = self.top + @as(usize, @intCast(e.y(self.rows_rect)));
+    return if (self.selectable(index)) index else null;
 }
 
 fn switchPage(self: *OptionsDialog, page: Page) void {
@@ -466,6 +556,7 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
 
     // Page list.
     const list_width: u16 = 18;
+    self.pages_rect = .of(box.child(.{ .width = list_width, .height = @intCast(std.enums.values(Page).len) }));
     for (std.enums.values(Page), 0..) |page, i| {
         const selected = page == self.page;
         var style: vaxis.Style = .{};
@@ -481,8 +572,11 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
 
     const content = box.child(.{ .x_off = list_width + 2, .y_off = 0, .width = box.width -| (list_width + 2), .height = box.height -| 3 });
     self.page_height = @max(1, content.height);
-    if (self.row < self.top) self.top = self.row;
-    if (self.row >= self.top + content.height) self.top = self.row + 1 - content.height;
+    self.rows_rect = .of(content);
+    if (self.follow_row) {
+        if (self.row < self.top) self.top = self.row;
+        if (self.row >= self.top + content.height) self.top = self.row + 1 - content.height;
+    }
     if (self.page == .keyboard) {
         try self.drawKeyboard(content, theme, arena);
     } else {
@@ -503,6 +597,7 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
     }
     const button_row = box.child(.{ .y_off = box.height -| 1, .height = 1 });
     var col: u16 = 1;
+    self.button_hits.clear();
     for (self.buttons()) |button| {
         const label = try std.fmt.allocPrint(arena, "[ {s} ]", .{button.label()});
         // OK, Cancel and Apply sit on the right, as in a QDialogButtonBox.
@@ -510,6 +605,7 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
         const focused = self.region == .buttons and self.button == button;
         const style: vaxis.Style = if (focused) theme.selected else .{ .bold = button == .ok };
         _ = button_row.printSegment(.{ .text = label, .style = style }, .{ .col_offset = col, .wrap = .none });
+        self.button_hits.add(.{ .x = button_row.x_off + col, .y = button_row.y_off, .width = @intCast(label.len), .height = 1 }, button);
         col += @intCast(label.len + 1);
     }
 }
@@ -564,8 +660,11 @@ fn drawKeyboard(self: *OptionsDialog, content: vaxis.Window, theme: Theme, arena
     _ = header.printSegment(.{ .text = "Shortcuts", .style = .{ .bold = true } }, .{ .col_offset = label_width, .wrap = .none });
     const list = content.child(.{ .y_off = 1, .height = content.height -| 1 });
     self.page_height = @max(1, list.height);
-    if (self.row < self.top) self.top = self.row;
-    if (self.row >= self.top + list.height) self.top = self.row + 1 - list.height;
+    self.rows_rect = .of(list);
+    if (self.follow_row) {
+        if (self.row < self.top) self.top = self.row;
+        if (self.row >= self.top + list.height) self.top = self.row + 1 - list.height;
+    }
     var screen_row: u16 = 0;
     while (screen_row < list.height) : (screen_row += 1) {
         const index = self.top + screen_row;

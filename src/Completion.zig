@@ -11,6 +11,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 const json = std.json;
@@ -38,6 +39,10 @@ fuzzy: bool = true,
 case_sensitive: bool = false,
 /// The word the items are filtered by.
 word: std.ArrayList(u8) = .empty,
+/// Where the popup was drawn last, and the row the left button went down
+/// on.
+rect: mouse.Rect = .{},
+pressed: ?usize = null,
 
 pub const visible_rows = 10;
 
@@ -437,6 +442,52 @@ fn scrollToSelection(self: *Completion) void {
 
 /// Draws the popup with its top left corner at (`x`, `y`) of `screen`, or
 /// above row `y` - 1 when it does not fit below.
+pub const MouseAction = enum { none, accept, hide };
+
+pub fn containsMouse(self: Completion, e: mouse.Event) bool {
+    return e.in(self.rect);
+}
+
+/// The popup (QCompleter's) hides on a press outside it, which goes
+/// nowhere else. Inside, a press selects an item and a click on it (the
+/// release on the same item) inserts it; the wheel scrolls.
+pub fn handleMouse(self: *Completion, e: mouse.Event) MouseAction {
+    const count = self.shown.items.len;
+    if (e.isWheel()) {
+        if (!self.containsMouse(e)) return .none;
+        const target = @as(isize, @intCast(self.top)) + e.wheelLines();
+        self.top = @min(count -| visible_rows, @as(usize, @intCast(@max(0, target))));
+        return .none;
+    }
+    switch (e.kind) {
+        .press => {
+            self.pressed = null;
+            if (!self.containsMouse(e)) return .hide;
+            if (e.button != .left) return .none;
+            const index = self.itemAt(e) orelse return .none;
+            self.selected = index;
+            self.pressed = index;
+        },
+        .drag => if (self.pressed != null) if (self.itemAt(e)) |index| {
+            self.selected = index;
+            self.pressed = index;
+        },
+        .release => {
+            const pressed = self.pressed orelse return .none;
+            self.pressed = null;
+            if (self.itemAt(e) == pressed) return .accept;
+        },
+        .motion => {},
+    }
+    return .none;
+}
+
+fn itemAt(self: Completion, e: mouse.Event) ?usize {
+    if (!self.containsMouse(e)) return null;
+    const index = self.top + @as(usize, @intCast(e.y(self.rect)));
+    return if (index < self.shown.items.len) index else null;
+}
+
 pub fn draw(self: *Completion, screen: vaxis.Window, x: i17, y: i17, theme: Theme, arena: Allocator) !void {
     const count = self.shown.items.len;
     if (!self.visible or count == 0) return;
@@ -458,6 +509,7 @@ pub fn draw(self: *Completion, screen: vaxis.Window, x: i17, y: i17, theme: Them
     if (top < 0) top = 0;
     const left: i17 = @max(0, @min(x, @as(i17, screen.width) - w));
     const box = screen.child(.{ .x_off = left, .y_off = top, .width = w, .height = rows });
+    self.rect = .of(box);
     box.fill(.{ .style = theme.input });
     for (self.shown.items[self.top..end], 0..) |index, row_index| {
         const item = self.items.items[index];

@@ -18,6 +18,7 @@ const vaxis = @import("vaxis");
 const LineEdit = @import("LineEdit.zig");
 const Clipboard = @import("Clipboard.zig");
 const Theme = @import("theme.zig").Theme;
+const mouse = @import("mouse.zig");
 const text_layout = @import("text_layout.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
@@ -37,6 +38,12 @@ entries: std.ArrayList(Entry) = .empty,
 /// An index into `entries`.
 selected: ?usize = null,
 scroll: usize = 0,
+/// False after the wheel scrolled the selection out of view.
+follow_selection: bool = true,
+/// Where the list was drawn last, and whether the left button went down
+/// in the field.
+list_rect: mouse.Rect = .{},
+pressed_input: bool = false,
 
 pub const Action = enum { none, cancel, accept };
 
@@ -176,7 +183,52 @@ pub fn paste(self: *PathPrompt, text: []const u8) !void {
     }
 }
 
+/// The field takes clicks and drags; in the list a click selects an
+/// entry and a double click does what Enter does with it.
+pub fn handleMouse(self: *PathPrompt, e: mouse.Event) !Action {
+    const count = self.entries.items.len;
+    if (e.isWheel()) {
+        const lines = e.wheelLines();
+        const rows: usize = self.list_rect.height;
+        const target = @as(isize, @intCast(self.scroll)) + lines;
+        self.scroll = @min(count -| rows, @as(usize, @intCast(@max(0, target))));
+        self.follow_selection = false;
+        return .none;
+    }
+    switch (e.kind) {
+        .press => {
+            self.pressed_input = false;
+            if (e.button != .left) return .none;
+            if (self.input.mousePress(e)) {
+                self.pressed_input = true;
+                self.selected = null;
+                return .none;
+            }
+            const index = self.entryAt(e) orelse return .none;
+            self.selected = index;
+            self.follow_selection = true;
+            if (e.clicks == 2) return self.handleKey(.{ .codepoint = Key.enter });
+        },
+        .drag => if (self.pressed_input) {
+            self.input.mouseDrag(e);
+        } else if (self.entryAt(e)) |index| {
+            self.selected = index;
+            self.follow_selection = true;
+        },
+        .release => self.pressed_input = false,
+        .motion => {},
+    }
+    return .none;
+}
+
+fn entryAt(self: PathPrompt, e: mouse.Event) ?usize {
+    if (!e.in(self.list_rect)) return null;
+    const index = self.scroll + @as(usize, @intCast(e.y(self.list_rect)));
+    return if (index < self.entries.items.len) index else null;
+}
+
 pub fn handleKey(self: *PathPrompt, key: Key) !Action {
+    self.follow_selection = true;
     if (key.matches(Key.escape, .{})) return .cancel;
     if (key.codepoint == Key.enter or key.codepoint == Key.kp_enter) {
         if (self.selected) |index| {
@@ -241,12 +293,13 @@ pub fn draw(self: *PathPrompt, area: vaxis.Window, theme: Theme, arena: Allocato
     }
 
     const list = box.child(.{ .y_off = 2, .height = box.height -| 2 });
+    self.list_rect = .of(list);
     const rows: usize = list.height;
     if (rows == 0) return;
-    if (self.selected) |index| {
+    if (self.selected) |index| if (self.follow_selection) {
         if (index < self.scroll) self.scroll = index;
         if (index >= self.scroll + rows) self.scroll = index - rows + 1;
-    }
+    };
     self.scroll = @min(self.scroll, self.entries.items.len -| rows);
     const end = @min(self.entries.items.len, self.scroll + rows);
     for (self.entries.items[self.scroll..end], 0..) |entry, i| {

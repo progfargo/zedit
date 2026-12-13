@@ -36,6 +36,10 @@ const MenuBar = @import("MenuBar.zig");
 const Keymap = @import("Keymap.zig");
 const Settings = @import("Settings.zig");
 const OptionsDialog = @import("OptionsDialog.zig");
+const ContextMenu = @import("ContextMenu.zig");
+const InputDialog = @import("InputDialog.zig");
+const FileOps = @import("FileOps.zig");
+const mouse = @import("mouse.zig");
 const syntax = @import("syntax.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
@@ -170,7 +174,113 @@ build_started: std.Io.Timestamp = undefined,
 /// Scratch buffer for output collected from the runner.
 build_output: std.ArrayList(u8) = .empty,
 
+/// The right-click menus.
+context_menu: ContextMenu,
+/// What the shown context menu is about.
+context_target: ContextTarget = .none,
+/// The folder view row the menu is for; owned.
+context_path: std.ArrayList(u8) = .empty,
+/// The folder view's Create File, Create Folder and rename dialogs.
+input_dialog: InputDialog,
+/// The folder view's Copy: the paths Paste copies; owned.
+file_clipboard: std.ArrayList([]u8) = .empty,
+/// A Paste going through the copied paths.
+paste: ?Paste = null,
+/// The path a file question is about, and the text of a message box;
+/// owned.
+prompt_path: std.ArrayList(u8) = .empty,
+prompt_text: std.ArrayList(u8) = .empty,
+/// Where the trash is looked for; set by main.zig.
+data_home: ?[]const u8 = null,
+/// `TZ`, for the trash's deletion dates; set by main.zig.
+tz_env: ?[]const u8 = null,
+/// The tabs a tab menu item closes, asking about unsaved ones in turn.
+close_queue: std.ArrayList(*Editor) = .empty,
+
+/// Where the panels were drawn last, for the mouse.
+layout: Layout = .{},
+tab_hits: mouse.Hits(TabHit, 128) = .{},
+prompt_hits: mouse.Hits(u21, 8) = .{},
+/// The last press, for double and triple clicks.
+last_click: ?LastClick = null,
+/// What the left button was pressed on; moves and the release go there.
+drag: Drag = .none,
+/// The side panel's width and the bottom panel's height when the user
+/// dragged their borders.
+tree_width_setting: ?u16 = null,
+bottom_height_setting: ?u16 = null,
+
 pub const Bottom = enum { output, search };
+
+const ContextTarget = union(enum) {
+    none,
+    /// The folder view: a row (path and kind owned in `prompt_path`'s
+    /// sibling `context_path`) or no row.
+    tree: struct { kind: ?FileTree.Node.Kind, root: bool },
+    tab: *Editor,
+    editor,
+};
+
+const Paste = struct {
+    /// Owned copies of the paths.
+    sources: [][]u8,
+    next: usize = 0,
+    /// The folder pasted into; owned.
+    dir: []u8,
+    /// Keep Both All or Replace All.
+    all: ?PasteAnswer = null,
+
+    fn deinit(paste: Paste, allocator: Allocator) void {
+        for (paste.sources) |source| allocator.free(source);
+        allocator.free(paste.sources);
+        allocator.free(paste.dir);
+    }
+};
+
+const PasteAnswer = enum { keep_both, replace };
+
+const Layout = struct {
+    tree: ?mouse.Rect = null,
+    editor: mouse.Rect = .{},
+    tabs: mouse.Rect = .{},
+    find: ?mouse.Rect = null,
+    bottom: mouse.Rect = .{},
+    /// The rows and columns whose drag resizes the panels.
+    tree_border: ?i32 = null,
+    bottom_border: i32 = 0,
+    body: mouse.Rect = .{},
+};
+
+const TabHit = union(enum) {
+    tab: usize,
+    previous,
+    next,
+};
+
+const LastClick = struct {
+    time_ms: i64,
+    col: i32,
+    row: i32,
+    button: mouse.Button,
+    count: u8,
+};
+
+const Drag = enum {
+    none,
+    tree,
+    editor,
+    find,
+    bottom,
+    input_dialog,
+    path_prompt,
+    quick_open,
+    completion,
+    build_menu,
+    options,
+    tree_border,
+    bottom_border,
+    menu,
+};
 
 /// The language servers zedit knows; looked up on PATH.
 pub const LspServer = enum {
@@ -230,6 +340,12 @@ const Prompt = union(enum) {
     disk_deleted: *Editor,
     /// Help > About.
     about,
+    /// Delete File, Delete Folder or Move To Trash for `prompt_path`.
+    confirm_file: ContextMenu.FileAction,
+    /// QMessageBox::information with `prompt_text` and OK.
+    message: []const u8,
+    /// Paste found `prompt_text`'s name taken in the folder.
+    paste_conflict,
 };
 
 const PathPurpose = enum { new_file, save_as, open_file, open_folder };
@@ -254,7 +370,7 @@ const ProjectArgs = struct {
 };
 
 /// What a save started by closing or quitting continues with.
-const Then = enum { none, close, close_all, save_all, quit };
+const Then = enum { none, close, close_all, save_all, quit, close_queue };
 
 pub const Focus = enum {
     tree,
@@ -303,6 +419,8 @@ pub fn init(allocator: Allocator, io: std.Io) !App {
         }),
         .completion = Completion.init(allocator),
         .options_dialog = OptionsDialog.init(allocator),
+        .context_menu = ContextMenu.init(allocator),
+        .input_dialog = InputDialog.init(allocator),
     };
     try app.editors.append(allocator, editor);
     app.output.print(.info, "F10 opens the menus. File > Open Folder adds a folder; Ctrl+O opens a file.", .{});
@@ -349,6 +467,15 @@ pub fn deinit(self: *App) void {
     for (self.project_args.items) |args| args.deinit(self.allocator);
     self.project_args.deinit(self.allocator);
     if (self.build_project) |folder| self.allocator.free(folder);
+    self.context_menu.deinit();
+    self.input_dialog.deinit();
+    self.clearFileClipboard();
+    self.file_clipboard.deinit(self.allocator);
+    if (self.paste) |paste| paste.deinit(self.allocator);
+    self.prompt_path.deinit(self.allocator);
+    self.prompt_text.deinit(self.allocator);
+    self.context_path.deinit(self.allocator);
+    self.close_queue.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -396,7 +523,7 @@ pub fn afterEvent(self: *App) void {
         const anchor = self.completion_items_anchor;
         if (self.focus != .editor or anchor == null or anchor.?.editor != self.editor or self.prompt != null or
             self.path_prompt.visible or self.quick_open.visible or self.build_menu.visible or self.menu_bar.active() or
-            self.options_dialog.visible)
+            self.options_dialog.visible or self.context_menu.visible or self.input_dialog.visible)
         {
             self.completion.hide();
         }
@@ -416,7 +543,13 @@ pub fn afterEvent(self: *App) void {
 }
 
 pub fn handlePaste(self: *App, text: []const u8) void {
-    if (self.prompt != null) return;
+    if (self.prompt != null or self.context_menu.visible) return;
+    if (self.input_dialog.visible) {
+        self.input_dialog.paste(text) catch |err| {
+            self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+        };
+        return;
+    }
     if (self.path_prompt.visible) {
         self.path_prompt.paste(text) catch |err| {
             self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
@@ -474,6 +607,10 @@ pub fn handlePaste(self: *App, text: []const u8) void {
 
 fn dispatchKey(self: *App, key: Key) !void {
     if (self.prompt != null) return self.answerPrompt(key);
+    // A key ends a drag, as Qt drops the mouse grab.
+    self.drag = .none;
+    if (self.context_menu.visible) return self.contextMenuResult(self.context_menu.handleKey(key));
+    if (self.input_dialog.visible) return self.inputDialogAction(try self.input_dialog.handleKey(key));
     if (self.path_prompt.visible) {
         switch (try self.path_prompt.handleKey(key)) {
             .none => {},
@@ -482,35 +619,8 @@ fn dispatchKey(self: *App, key: Key) !void {
         }
         return;
     }
-    if (self.options_dialog.visible) {
-        switch (try self.options_dialog.handleKey(key)) {
-            .none => {},
-            .close => self.options_dialog.hide(),
-            .apply => |apply| {
-                self.applyOptions(self.options_dialog.values);
-                if (apply.close) self.options_dialog.hide();
-            },
-            .edit_scheme => {
-                self.applyOptions(self.options_dialog.values);
-                self.options_dialog.hide();
-                try self.editColorScheme(self.color_scheme);
-            },
-        }
-        return;
-    }
-    if (self.build_menu.visible) {
-        switch (try self.build_menu.handleKey(key)) {
-            .none => {},
-            .close => self.build_menu.hide(),
-            .run => |step| {
-                self.build_step.clearRetainingCapacity();
-                try self.build_step.appendSlice(self.allocator, step);
-                self.build_menu.hide();
-                try self.startBuild(.step);
-            },
-        }
-        return;
-    }
+    if (self.options_dialog.visible) return self.optionsResult(try self.options_dialog.handleKey(key));
+    if (self.build_menu.visible) return self.buildMenuAction(try self.build_menu.handleKey(key));
     // The popup takes every key while it is open, as a Qt popup does.
     if (self.quick_open.visible) return self.quickOpenAction(try self.quick_open.handleKey(key));
     if (self.menu_bar.active()) {
@@ -533,6 +643,11 @@ fn dispatchKey(self: *App, key: Key) !void {
         self.menu_bar.open(index);
         return;
     };
+    // QWidget: the Menu key and Shift+F10 ask for the context menu.
+    if (key.matches(Key.f10, .{ .shift = true }) or key.matches(Key.menu, .{})) {
+        if (self.completion.visible) self.completion.hide();
+        return self.showKeyboardContextMenu();
+    }
     // The completion popup takes its keys first (CodeCompleter's event
     // filter), Ctrl+N and Ctrl+P included.
     if (self.completion.visible and self.focus == .editor) {
@@ -553,7 +668,7 @@ fn dispatchKey(self: *App, key: Key) !void {
 
     switch (self.focus) {
         .tree => switch (try self.tree.handleKey(self.io, key)) {
-            .none => {},
+            .none, .context_menu => {},
             .open_file => |path| _ = try self.openFile(path),
         },
         .editor => {
@@ -563,20 +678,8 @@ fn dispatchKey(self: *App, key: Key) !void {
             try self.completeAfterKey(key);
             try self.signatureAfterChange(version);
         },
-        .find => switch (try self.find.handleKey(key)) {
-            .none => {},
-            .find_next => try self.findNext(false),
-            .replace => try self.replace(false),
-            .replace_all => try self.replace(true),
-            .close => self.hideFind(),
-        },
-        .output => if (self.bottom == .search) switch (try self.search_panel.handleKey(key)) {
-            .none => {},
-            .start => try self.startFileSearch(),
-            .cancel => self.cancelFileSearch(),
-            .current_folder => try self.searchCurrentFolder(),
-            .open => |index| try self.openSearchResult(index),
-        } else switch (try self.output.handleKey(key)) {
+        .find => try self.findAction(try self.find.handleKey(key)),
+        .output => if (self.bottom == .search) try self.searchAction(try self.search_panel.handleKey(key)) else switch (try self.output.handleKey(key)) {
             .none => {},
             .jump => |location| try self.jumpTo(location),
             .send_input => |line| try self.runner.writeInput(line),
@@ -589,8 +692,849 @@ fn dispatchKey(self: *App, key: Key) !void {
 }
 
 // ---------------------------------------------------------------------------
+// The mouse
+// ---------------------------------------------------------------------------
+
+/// Whether moving the mouse with no button held changes anything: menus
+/// follow the pointer.
+fn wantsMotion(self: App) bool {
+    return self.menu_bar.active() or self.context_menu.visible;
+}
+
+/// Errors are reported in the output panel. Returns false for an event
+/// that changes nothing, so the screen need not be drawn again.
+pub fn handleMouse(self: *App, m: vaxis.Mouse) bool {
+    var e = mouse.Event.from(m);
+    if (e.kind == .motion and !self.wantsMotion()) return false;
+    if (e.kind == .press and !e.isWheel()) {
+        const now = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
+        var count: u8 = 1;
+        if (self.last_click) |last| {
+            if (last.button == e.button and last.col == e.col and last.row == e.row and now - last.time_ms <= mouse.double_click_ms) {
+                count = last.count % 3 + 1;
+            }
+        }
+        self.last_click = .{ .time_ms = now, .col = e.col, .row = e.row, .button = e.button, .count = count };
+        e.clicks = count;
+    }
+    self.dispatchMouse(e) catch |err| {
+        self.output.print(.err, "Error: {s}", .{@errorName(err)});
+    };
+    self.trackNavigation();
+    self.afterEvent();
+    return true;
+}
+
+fn dispatchMouse(self: *App, e: mouse.Event) !void {
+    if (e.kind == .press) {
+        self.hideSignatureTip();
+        self.quit_confirmation_pending = false;
+    }
+    // Moves and the release follow the press that started them, as a Qt
+    // widget grabs the mouse.
+    if (self.drag != .none and (e.kind == .drag or e.kind == .release)) {
+        const target = self.drag;
+        if (e.kind == .release) self.drag = .none;
+        return self.dragTo(target, e);
+    }
+    // Message boxes and dialogs are modal; popups close on a press
+    // outside them, which goes nowhere else.
+    if (self.prompt != null) return self.promptMouse(e);
+    if (self.context_menu.visible) return self.contextMenuResult(self.context_menu.handleMouse(e));
+    if (self.input_dialog.visible) {
+        if (e.isPress(.left)) self.drag = .input_dialog;
+        return self.inputDialogAction(self.input_dialog.handleMouse(e, false));
+    }
+    if (self.path_prompt.visible) {
+        if (e.isPress(.left)) self.drag = .path_prompt;
+        return self.pathPromptMouse(e);
+    }
+    if (self.options_dialog.visible) {
+        if (e.isPress(.left)) self.drag = .options;
+        return self.optionsMouse(e);
+    }
+    if (self.build_menu.visible) {
+        if (e.isPress(.left)) self.drag = .build_menu;
+        return self.buildMenuMouse(e);
+    }
+    if (self.quick_open.visible) {
+        if (e.isPress(.left) and self.quick_open.containsMouse(e)) self.drag = .quick_open;
+        // The press that closes the popup goes nowhere else.
+        return self.quickOpenMouse(e);
+    }
+    if (e.kind == .press and !self.menu_bar.active()) self.updateMenuState();
+    if (self.menu_bar.handleMouse(e)) |result| {
+        switch (result) {
+            .none, .close => {},
+            .run => |command| try self.runCommand(command),
+        }
+        return;
+    }
+    if (self.completion.visible and self.focus == .editor and (e.kind == .press or (e.isWheel() and self.completion.containsMouse(e)))) {
+        if (e.isPress(.left)) self.drag = .completion;
+        return self.completionMouse(e);
+    }
+    if (e.kind == .motion or e.kind == .release or e.kind == .drag) return;
+
+    const layout = self.layout;
+    // The wheel scrolls what is under the pointer without focusing it.
+    if (e.isWheel()) {
+        if (layout.tree) |rect| if (e.in(rect)) {
+            _ = try self.tree.handleMouse(self.io, e);
+            return;
+        };
+        if (e.in(layout.editor)) {
+            _ = try self.editor.handleMouse(e, false);
+            return;
+        }
+        if (e.in(layout.bottom)) try self.bottomMouse(e);
+        return;
+    }
+    // QSplitter handles: the borders between the panels.
+    if (e.button == .left) {
+        if (layout.tree_border) |col| if (e.col == col or e.col == col + 1) if (e.row >= layout.body.y and e.row < layout.body.y + layout.body.height - 1) {
+            self.drag = .tree_border;
+            return;
+        };
+        if ((e.row == layout.bottom_border or e.row == layout.bottom_border + 1) and e.col >= layout.editor.x and e.col < layout.editor.x + layout.editor.width) {
+            self.drag = .bottom_border;
+            return;
+        }
+    }
+    if (layout.tree) |rect| if (e.in(rect)) {
+        self.focus = .tree;
+        if (e.button == .left) self.drag = .tree;
+        switch (try self.tree.handleMouse(self.io, e)) {
+            .none => {},
+            .open_file => |path| _ = try self.openFile(path),
+            .context_menu => |node| try self.showTreeMenu(node, e.col, e.row),
+        }
+        return;
+    };
+    if (e.in(layout.tabs)) return self.tabMouse(e);
+    if (e.in(layout.editor)) {
+        self.focus = .editor;
+        if (!self.editor.containsMouse(e)) return;
+        if (e.button == .left) self.drag = .editor;
+        return self.editorMouseAction(try self.editor.handleMouse(e, false), e);
+    }
+    if (layout.find) |rect| if (e.in(rect)) {
+        self.focus = .find;
+        if (e.button == .left) self.drag = .find;
+        return self.findAction(try self.find.handleMouse(e));
+    };
+    if (e.in(layout.bottom)) {
+        self.focus = .output;
+        if (e.button == .left) self.drag = .bottom;
+        return self.bottomMouse(e);
+    }
+}
+
+fn dragTo(self: *App, target: Drag, e: mouse.Event) !void {
+    switch (target) {
+        .none, .menu => {},
+        .tree => _ = try self.tree.handleMouse(self.io, e),
+        .editor => return self.editorMouseAction(try self.editor.handleMouse(e, true), e),
+        .find => try self.findAction(try self.find.handleMouse(e)),
+        .bottom => try self.bottomMouse(e),
+        .input_dialog => try self.inputDialogAction(self.input_dialog.handleMouse(e, true)),
+        .path_prompt => try self.pathPromptMouse(e),
+        .options => try self.optionsMouse(e),
+        .build_menu => try self.buildMenuMouse(e),
+        .quick_open => try self.quickOpenMouse(e),
+        .completion => try self.completionMouse(e),
+        .tree_border => if (e.kind == .drag) {
+            const body = self.layout.body;
+            const width = std.math.clamp(e.col - body.x + 1, 8, @as(i32, body.width) - 20);
+            if (width > 0) self.tree_width_setting = @intCast(width);
+        },
+        .bottom_border => if (e.kind == .drag) {
+            const body = self.layout.body;
+            // The status bar is the body's last row.
+            const bottom_edge = body.y + @as(i32, body.height) - 1;
+            const height = std.math.clamp(bottom_edge - e.row, 3, @as(i32, body.height) - 6);
+            if (height > 0) self.bottom_height_setting = @intCast(height);
+        },
+    }
+}
+
+/// The output panel or File Search's panel.
+fn bottomMouse(self: *App, e: mouse.Event) !void {
+    if (self.bottom == .search) return self.searchAction(try self.search_panel.handleMouse(e));
+    if (self.output.handleMouse(e)) |location| try self.jumpTo(location);
+}
+
+fn pathPromptMouse(self: *App, e: mouse.Event) !void {
+    switch (try self.path_prompt.handleMouse(e)) {
+        .none => {},
+        .cancel => self.cancelPath(),
+        .accept => try self.acceptPath(),
+    }
+}
+
+fn optionsMouse(self: *App, e: mouse.Event) !void {
+    try self.optionsResult(try self.options_dialog.handleMouse(e));
+}
+
+fn optionsResult(self: *App, result: OptionsDialog.Result) !void {
+    switch (result) {
+        .none => {},
+        .close => self.options_dialog.hide(),
+        .apply => |apply| {
+            self.applyOptions(self.options_dialog.values);
+            if (apply.close) self.options_dialog.hide();
+        },
+        .edit_scheme => {
+            self.applyOptions(self.options_dialog.values);
+            self.options_dialog.hide();
+            try self.editColorScheme(self.color_scheme);
+        },
+    }
+}
+
+fn buildMenuMouse(self: *App, e: mouse.Event) !void {
+    try self.buildMenuAction(try self.build_menu.handleMouse(e));
+}
+
+fn buildMenuAction(self: *App, build_action: BuildMenu.Action) !void {
+    switch (build_action) {
+        .none => {},
+        .close => self.build_menu.hide(),
+        .run => |step| {
+            self.build_step.clearRetainingCapacity();
+            try self.build_step.appendSlice(self.allocator, step);
+            self.build_menu.hide();
+            try self.startBuild(.step);
+        },
+    }
+}
+
+fn quickOpenMouse(self: *App, e: mouse.Event) !void {
+    try self.quickOpenAction(try self.quick_open.handleMouse(e));
+}
+
+fn completionMouse(self: *App, e: mouse.Event) !void {
+    switch (self.completion.handleMouse(e)) {
+        .none => {},
+        .accept => if (self.completion.visible) try self.acceptCompletion(),
+        .hide => self.completion.hide(),
+    }
+}
+
+fn editorMouseAction(self: *App, action: Editor.MouseAction, e: mouse.Event) !void {
+    switch (action) {
+        .none => {},
+        .context_menu => try self.showEditorMenu(e.col, e.row),
+        .go_to_definition => try self.goToDefinition(),
+    }
+}
+
+fn tabMouse(self: *App, e: mouse.Event) !void {
+    const hit = self.tab_hits.at(e) orelse return;
+    switch (hit) {
+        .previous => if (e.button == .left) self.switchTab(false),
+        .next => if (e.button == .left) self.switchTab(true),
+        .tab => |index| {
+            if (index >= self.editors.items.len) return;
+            switch (e.button) {
+                .left => {
+                    self.switchTo(index, true);
+                    self.focus = .editor;
+                },
+                // EditorManager::eventFilter: the middle button closes it.
+                .middle => try self.closeEditor(index),
+                .right => try self.showTabMenu(self.editors.items[index], e.col, e.row),
+                else => {},
+            }
+        },
+    }
+}
+
+fn promptMouse(self: *App, e: mouse.Event) !void {
+    if (!e.isPress(.left)) return;
+    const letter = self.prompt_hits.at(e) orelse return;
+    try self.answerPrompt(.{ .codepoint = letter, .text = null });
+}
+
+fn inputDialogAction(self: *App, action: InputDialog.Action) !void {
+    switch (action) {
+        .none => {},
+        .cancel => self.input_dialog.hide(),
+        .button => |index| try self.acceptInputDialog(index),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Context menus
+// ---------------------------------------------------------------------------
+
+/// Shift+F10 or the Menu key: the focused panel's context menu, at its
+/// current row (QContextMenuEvent::Keyboard).
+fn showKeyboardContextMenu(self: *App) !void {
+    switch (self.focus) {
+        .tree => {
+            if (self.layout.tree == null) return;
+            const rect = self.tree.rect;
+            if (self.tree.rows.items.len == 0) return self.showTreeMenu(null, rect.x, rect.y);
+            const node = self.tree.rows.items[self.tree.selected];
+            const row = rect.y + @as(i32, @intCast(self.tree.selected -| self.tree.scroll));
+            try self.showTreeMenu(node, rect.x + @as(i32, @intCast(node.depth * 2 + 2)), row);
+        },
+        .editor => {
+            const cell = (try self.editor.screenCell(self.editor.row, self.editor.col)) orelse return self.showEditorMenu(self.layout.editor.x + 1, self.layout.editor.y + 1);
+            try self.showEditorMenu(cell.x, cell.y + 1);
+        },
+        else => {},
+    }
+}
+
+fn menuAction(id: ContextMenu.Id, label: []const u8, shortcut: []const u8, enabled: bool) ContextMenu.Item {
+    return .{ .action = .{ .label = label, .id = id, .shortcut = shortcut, .enabled = enabled } };
+}
+
+fn fileItem(file_action: ContextMenu.FileAction, enabled: bool) ContextMenu.Item {
+    return menuAction(.{ .file = file_action }, file_action.label(), "", enabled);
+}
+
+/// MultiFolderView::customContextMenuRequested.
+fn showTreeMenu(self: *App, node: ?*FileTree.Node, x: i32, y: i32) !void {
+    const a = self.context_menu.begin();
+    var items: std.ArrayList(ContextMenu.Item) = .empty;
+    self.context_path.clearRetainingCapacity();
+    const target = node orelse {
+        try items.append(a, fileItem(.open_folder, true));
+        self.context_target = .{ .tree = .{ .kind = null, .root = false } };
+        self.context_menu.show(items.items, x, y);
+        return;
+    };
+    try self.context_path.appendSlice(self.allocator, target.path);
+    const root = self.tree.isRoot(target);
+    self.context_target = .{ .tree = .{ .kind = target.kind, .root = root } };
+    const can_paste = self.file_clipboard.items.len > 0;
+    // BaseFolderView::canMoveToTrash: the trash replaces Delete when there
+    // is one.
+    const trash = try FileOps.findTrash(self.allocator, self.io, self.data_home, if (self.home_dir.len > 0) self.home_dir else null);
+    defer if (trash) |t| t.deinit(self.allocator);
+    if (root) {
+        try items.appendSlice(a, &.{
+            fileItem(.new_file, true),
+            fileItem(.new_folder, true),
+            .separator,
+            fileItem(.reload_folder, true),
+            fileItem(.close_folder, true),
+            .separator,
+            fileItem(.copy, true),
+            fileItem(.paste, can_paste),
+            .separator,
+            fileItem(.copy_path, true),
+        });
+    } else if (target.kind == .directory) {
+        try items.appendSlice(a, &.{
+            fileItem(.new_file, true),
+            fileItem(.new_folder, true),
+            fileItem(.rename_folder, true),
+            fileItem(if (trash != null) .move_to_trash else .delete_folder, true),
+            .separator,
+            fileItem(.copy, true),
+            fileItem(.paste, can_paste),
+            .separator,
+            fileItem(.copy_path, true),
+        });
+    } else {
+        try items.appendSlice(a, &.{
+            fileItem(.open_file, true),
+            .separator,
+            fileItem(.new_file, true),
+            fileItem(.new_folder, true),
+            fileItem(.rename_file, true),
+            fileItem(if (trash != null) .move_to_trash else .delete_file, true),
+            .separator,
+            fileItem(.copy, true),
+            fileItem(.paste, can_paste),
+            .separator,
+            fileItem(.copy_path, true),
+        });
+    }
+    self.context_menu.show(items.items, x, y);
+}
+
+/// The first key bound to `command`, as menus show it.
+fn shortcutText(self: *App, a: Allocator, command: Keymap.Command) ![]const u8 {
+    const bindings = self.keymap.bindings.getPtrConst(command).slice();
+    if (bindings.len == 0) return "";
+    return std.fmt.allocPrint(a, "{f}", .{bindings[0]});
+}
+
+fn commandItem(self: *App, a: Allocator, command: Keymap.Command, enabled: bool) !ContextMenu.Item {
+    return menuAction(.{ .command = command }, command.label(), try self.shortcutText(a, command), enabled);
+}
+
+/// LiteEditor's context menu, with the items zedit has, and the Go
+/// editor's Jump to Declaration as Go to Definition.
+fn showEditorMenu(self: *App, x: i32, y: i32) !void {
+    const a = self.context_menu.begin();
+    const has_selection = self.editor.selection() != null;
+    const advanced = try a.dupe(ContextMenu.Item, &.{
+        try self.commandItem(a, .duplicate, true),
+        try self.commandItem(a, .copy_line, true),
+        try self.commandItem(a, .delete_line, true),
+        try self.commandItem(a, .cut_line, true),
+        try self.commandItem(a, .move_line_up, true),
+        try self.commandItem(a, .move_line_down, true),
+        try self.commandItem(a, .copy_line_up, true),
+        try self.commandItem(a, .copy_line_down, true),
+        try self.commandItem(a, .join_lines, true),
+        try self.commandItem(a, .insert_line_before, true),
+        try self.commandItem(a, .insert_line_after, true),
+        .separator,
+        try self.commandItem(a, .select_all, true),
+    });
+    const goto = try a.dupe(ContextMenu.Item, &.{
+        try self.commandItem(a, .go_to_line, true),
+        try self.commandItem(a, .go_to_matching_brace, true),
+    });
+    const items = try a.dupe(ContextMenu.Item, &.{
+        try self.commandItem(a, .cut, has_selection),
+        try self.commandItem(a, .copy, has_selection),
+        try self.commandItem(a, .paste, self.clipboard.text.items.len > 0),
+        .separator,
+        .{ .submenu = .{ .label = "Advanced", .items = advanced } },
+        .{ .submenu = .{ .label = "Goto", .items = goto } },
+        .separator,
+        try self.commandItem(a, .toggle_comment, true),
+        .separator,
+        try self.commandItem(a, .go_to_definition, self.currentServer() != null),
+    });
+    self.context_target = .editor;
+    self.context_menu.show(items, x, y);
+}
+
+fn tabItem(tab_action: ContextMenu.TabAction, shortcut: []const u8) ContextMenu.Item {
+    return menuAction(.{ .tab = tab_action }, tab_action.label(), shortcut, true);
+}
+
+/// EditorManager's tab context menus, with and without a file.
+fn showTabMenu(self: *App, editor: *Editor, x: i32, y: i32) !void {
+    const a = self.context_menu.begin();
+    const close_key = try self.shortcutText(a, .close_file);
+    var items: std.ArrayList(ContextMenu.Item) = .empty;
+    try items.appendSlice(a, &.{
+        tabItem(.close, close_key),
+        tabItem(.close_others, ""),
+        tabItem(.close_left, ""),
+        tabItem(.close_right, ""),
+        tabItem(.close_all, ""),
+    });
+    if (editor.path != null) {
+        try items.appendSlice(a, &.{
+            .separator,
+            tabItem(.close_same_folder, ""),
+            tabItem(.close_other_folders, ""),
+            .separator,
+            tabItem(.copy_path, ""),
+        });
+    }
+    self.context_target = .{ .tab = editor };
+    self.context_menu.show(items.items, x, y);
+}
+
+fn contextMenuResult(self: *App, result: ContextMenu.Result) !void {
+    switch (result) {
+        .none, .close => {},
+        .run => |id| switch (id) {
+            .command => |command| try self.runCommand(command),
+            .file => |file_action| try self.runFileAction(file_action),
+            .tab => |tab_action| switch (self.context_target) {
+                .tab => |editor| try self.runTabAction(tab_action, editor),
+                else => {},
+            },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The folder view's actions (BaseFolderView, MultiFolderView)
+// ---------------------------------------------------------------------------
+
+/// BaseFolderView::contextDir: the folder itself, or a file's folder.
+fn contextDir(self: *App) []const u8 {
+    const path = self.context_path.items;
+    switch (self.context_target) {
+        .tree => |t| if (t.kind == .directory) return path,
+        else => {},
+    }
+    return std.fs.path.dirname(path) orelse ".";
+}
+
+/// `path` made absolute without resolving a link at its end
+/// (QFileInfo::absoluteFilePath). Owned.
+fn absolutePath(self: *App, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return self.allocator.dupe(u8, path);
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const real_dir = try std.Io.Dir.cwd().realPathFileAlloc(self.io, dir, self.allocator);
+    defer self.allocator.free(real_dir);
+    const base = std.fs.path.basename(path);
+    if (base.len == 0 or std.mem.eql(u8, base, ".")) return self.allocator.dupe(u8, real_dir);
+    return std.fs.path.join(self.allocator, &.{ real_dir, base });
+}
+
+fn runFileAction(self: *App, file_action: ContextMenu.FileAction) !void {
+    const path = self.context_path.items;
+    switch (file_action) {
+        .open_folder => try self.showOpenFolder(),
+        .open_file => _ = try self.openFile(path),
+        // The folder view's paths are absolute, as its dialogs show them.
+        .new_file, .new_folder, .rename_file, .rename_folder => {
+            const target = try self.absolutePath(if (file_action == .new_file or file_action == .new_folder) self.contextDir() else path);
+            defer self.allocator.free(target);
+            try self.input_dialog.show(switch (file_action) {
+                .new_file => .new_file,
+                .new_folder => .new_folder,
+                .rename_file => .rename_file,
+                else => .rename_folder,
+            }, target);
+        },
+        .move_to_trash, .delete_file, .delete_folder => {
+            const absolute = try self.absolutePath(path);
+            defer self.allocator.free(absolute);
+            self.prompt_path.clearRetainingCapacity();
+            try self.prompt_path.appendSlice(self.allocator, absolute);
+            self.prompt = .{ .confirm_file = file_action };
+        },
+        .copy => {
+            // BaseFolderView::copyFile puts the item's URL on the clipboard.
+            const absolute = try self.absolutePath(path);
+            self.clearFileClipboard();
+            self.file_clipboard.append(self.allocator, absolute) catch |err| {
+                self.allocator.free(absolute);
+                return err;
+            };
+        },
+        .paste => try self.startPaste(self.contextDir()),
+        .copy_path => {
+            const absolute = try self.absolutePath(path);
+            defer self.allocator.free(absolute);
+            try self.clipboard.setText(absolute);
+        },
+        .reload_folder => self.refreshTree(),
+        .close_folder => if (self.tree.rootIndex(path)) |index| try self.closeFolder(index),
+    }
+}
+
+fn clearFileClipboard(self: *App) void {
+    for (self.file_clipboard.items) |item| self.allocator.free(item);
+    self.file_clipboard.clearRetainingCapacity();
+}
+
+/// A message box with OK (QMessageBox::information).
+fn showMessage(self: *App, title: []const u8, text: []const u8) !void {
+    self.prompt_text.clearRetainingCapacity();
+    try self.prompt_text.appendSlice(self.allocator, text);
+    self.prompt = .{ .message = title };
+}
+
+/// The Create and rename dialogs' buttons other than Cancel.
+fn acceptInputDialog(self: *App, button: usize) !void {
+    const dialog = &self.input_dialog;
+    dialog.hide();
+    const name = dialog.value();
+    const target = dialog.target.items;
+    switch (dialog.purpose) {
+        // BaseFolderView::newFile.
+        .new_file => {
+            if (name.len == 0) return;
+            const path = FileOps.createFile(self.allocator, self.io, target, name) catch |err| {
+                return self.showMessage("Create File", if (err == error.AlreadyExists) "A file with that name already exists!" else "Failed to create the file!");
+            };
+            defer self.allocator.free(path);
+            self.refreshTree();
+            // Create and Edit.
+            if (button == 1) _ = try self.openFile(path);
+        },
+        // BaseFolderView::newFolder.
+        .new_folder => {
+            if (name.len == 0) return;
+            const path = FileOps.createFolder(self.allocator, self.io, target, name) catch |err| {
+                return self.showMessage("Create Folder", if (err == error.AlreadyExists) "A folder with that name already exists!" else "Failed to create the folder!");
+            };
+            self.allocator.free(path);
+            self.refreshTree();
+        },
+        // BaseFolderView::renameFile and renameFolder.
+        .rename_file, .rename_folder => {
+            if (name.len == 0 or std.mem.eql(u8, name, std.fs.path.basename(target))) return;
+            const file = dialog.purpose == .rename_file;
+            const path = FileOps.rename(self.allocator, self.io, target, name) catch {
+                return self.showMessage(if (file) "Rename File" else "Rename Folder", if (file) "Failed to rename the file!" else "Failed to rename the folder!");
+            };
+            self.allocator.free(path);
+            self.refreshTree();
+        },
+    }
+}
+
+/// The confirmed Delete File, Delete Folder and Move To Trash.
+fn removeConfirmed(self: *App, file_action: ContextMenu.FileAction) !void {
+    const path = self.prompt_path.items;
+    switch (file_action) {
+        .delete_file => std.Io.Dir.cwd().deleteFile(self.io, path) catch {
+            return self.showMessage("Delete File", "Failed to delete the file!");
+        },
+        .delete_folder => std.Io.Dir.cwd().deleteTree(self.io, path) catch {
+            return self.showMessage("Delete Folder", "Failed to delete the folder!");
+        },
+        .move_to_trash => {
+            const trash = try FileOps.findTrash(self.allocator, self.io, self.data_home, if (self.home_dir.len > 0) self.home_dir else null) orelse {
+                self.output.print(.err, "cannot move file to trash \"{s}\"", .{path});
+                return;
+            };
+            defer trash.deinit(self.allocator);
+            const time = try FileOps.localTimeString(self.allocator, self.io, self.tz_env, std.Io.Timestamp.now(self.io, .real).toSeconds());
+            defer self.allocator.free(time);
+            FileOps.moveToTrash(self.allocator, self.io, trash, path, time) catch {
+                self.output.print(.err, "cannot move file to trash \"{s}\"", .{path});
+            };
+        },
+        else => {},
+    }
+    self.refreshTree();
+}
+
+/// BaseFolderView::pasteFile into `dir`.
+fn startPaste(self: *App, dir: []const u8) !void {
+    if (self.file_clipboard.items.len == 0) return;
+    const sources = try self.allocator.alloc([]u8, self.file_clipboard.items.len);
+    var made: usize = 0;
+    errdefer {
+        for (sources[0..made]) |source| self.allocator.free(source);
+        self.allocator.free(sources);
+    }
+    for (self.file_clipboard.items, sources) |item, *source| {
+        source.* = try self.allocator.dupe(u8, item);
+        made += 1;
+    }
+    const dir_copy = try self.allocator.dupe(u8, dir);
+    if (self.paste) |old| old.deinit(self.allocator);
+    self.paste = .{ .sources = sources, .dir = dir_copy };
+    try self.continuePaste(null);
+}
+
+fn finishPaste(self: *App) void {
+    if (self.paste) |paste| paste.deinit(self.allocator);
+    self.paste = null;
+    self.refreshTree();
+}
+
+fn reportPasteFailure(self: *App, source: []const u8, _: []const u8) void {
+    self.output.print(.err, "cannot paste file {s}", .{source});
+}
+
+/// Copies the remaining paths; stops at a name that is taken to ask,
+/// unless an "All" answer was given. `answer` is the answer for the path
+/// at `next`.
+fn continuePaste(self: *App, answer: ?PasteAnswer) !void {
+    const paste = &(self.paste orelse return);
+    const dst_path = std.Io.Dir.cwd().realPathFileAlloc(self.io, paste.dir, self.allocator) catch |err| {
+        self.output.print(.err, "Paste: {s}: {s}", .{ paste.dir, @errorName(err) });
+        return self.finishPaste();
+    };
+    defer self.allocator.free(dst_path);
+    var given = answer;
+    while (paste.next < paste.sources.len) : (paste.next += 1) {
+        const source = paste.sources[paste.next];
+        if (!FileOps.exists(self.io, source)) continue;
+        const real = std.Io.Dir.cwd().realPathFileAlloc(self.io, source, self.allocator) catch continue;
+        defer self.allocator.free(real);
+        const name = std.fs.path.basename(source);
+        const source_parent = std.fs.path.dirname(real) orelse real;
+        const is_dir = blk: {
+            const stat = std.Io.Dir.cwd().statFile(self.io, source, .{}) catch break :blk false;
+            break :blk stat.kind == .directory;
+        };
+        const same_folder = std.mem.eql(u8, source_parent, dst_path);
+        if (is_dir and !same_folder) {
+            if (std.mem.eql(u8, real, dst_path) or isInside(dst_path, real)) {
+                self.output.print(.err, "You can't paste \"{s}\" at this location because you can't paste an item into itself.", .{real});
+                continue;
+            }
+            const existing = try std.fs.path.join(self.allocator, &.{ dst_path, name });
+            defer self.allocator.free(existing);
+            if (FileOps.exists(self.io, existing) and isInside(real, existing)) {
+                self.output.print(.err, "The folder \"{s}\" can't be replaced by an item it contains.", .{real});
+                continue;
+            }
+        }
+        var dst_name: []u8 = if (same_folder)
+            try FileOps.copyName(self.allocator, self.io, dst_path, name)
+        else
+            try self.allocator.dupe(u8, name);
+        defer self.allocator.free(dst_name);
+        const taken_path = try std.fs.path.join(self.allocator, &.{ dst_path, dst_name });
+        defer self.allocator.free(taken_path);
+        if (FileOps.exists(self.io, taken_path)) {
+            const choice = paste.all orelse given orelse {
+                self.prompt_text.clearRetainingCapacity();
+                try self.prompt_text.appendSlice(self.allocator, dst_name);
+                self.prompt = .paste_conflict;
+                return;
+            };
+            switch (choice) {
+                .keep_both => {
+                    const both = try FileOps.keepBothName(self.allocator, self.io, dst_path, name);
+                    self.allocator.free(dst_name);
+                    dst_name = both;
+                },
+                .replace => self.trashForPaste(taken_path),
+            }
+        }
+        given = null;
+        if (is_dir) {
+            FileOps.copyTree(self.allocator, self.io, source, dst_path, dst_name, self, reportPasteFailure) catch {
+                self.output.print(.err, "copy dir {s} false!", .{source});
+            };
+        } else {
+            const dest = try std.fs.path.join(self.allocator, &.{ dst_path, dst_name });
+            defer self.allocator.free(dest);
+            FileOps.copyFile(self.io, source, dest) catch self.reportPasteFailure(source, dst_path);
+        }
+    }
+    self.finishPaste();
+}
+
+/// Replace: FileUtil::moveToTrash on the item in the way.
+fn trashForPaste(self: *App, path: []const u8) void {
+    const trash = (FileOps.findTrash(self.allocator, self.io, self.data_home, if (self.home_dir.len > 0) self.home_dir else null) catch null) orelse {
+        self.output.print(.err, "cannot move file to trash \"{s}\"", .{path});
+        return;
+    };
+    defer trash.deinit(self.allocator);
+    const time = FileOps.localTimeString(self.allocator, self.io, self.tz_env, std.Io.Timestamp.now(self.io, .real).toSeconds()) catch return;
+    defer self.allocator.free(time);
+    FileOps.moveToTrash(self.allocator, self.io, trash, path, time) catch {
+        self.output.print(.err, "cannot move file to trash \"{s}\"", .{path});
+    };
+}
+
+/// Whether `path` lies below the folder `dir`.
+fn isInside(path: []const u8, dir: []const u8) bool {
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+fn answerPasteConflict(self: *App, key: Key) !void {
+    const Choice = enum { stop, keep_both, keep_both_all, replace, replace_all };
+    const choice: Choice = if (key.matchesAny(&.{ 's', Key.escape, Key.enter, Key.kp_enter }, .{}))
+        .stop
+    else if (key.matches('b', .{}))
+        .keep_both
+    else if (key.matches('a', .{}))
+        .keep_both_all
+    else if (key.matches('r', .{}))
+        .replace
+    else if (key.matches('l', .{}))
+        .replace_all
+    else
+        return;
+    self.prompt = null;
+    switch (choice) {
+        .stop => self.finishPaste(),
+        .keep_both => try self.continuePaste(.keep_both),
+        .replace => try self.continuePaste(.replace),
+        .keep_both_all => {
+            if (self.paste) |*paste| paste.all = .keep_both;
+            try self.continuePaste(null);
+        },
+        .replace_all => {
+            if (self.paste) |*paste| paste.all = .replace;
+            try self.continuePaste(null);
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tab menu's actions (EditorManager)
+// ---------------------------------------------------------------------------
+
+fn runTabAction(self: *App, tab_action: ContextMenu.TabAction, editor: *Editor) !void {
+    const index = std.mem.indexOfScalar(*Editor, self.editors.items, editor) orelse return;
+    var list: std.ArrayList(*Editor) = .empty;
+    defer list.deinit(self.allocator);
+    switch (tab_action) {
+        .close => return self.closeEditor(index),
+        .close_all => {
+            self.close_all_remaining = self.editors.items.len;
+            return self.continueCloseAll();
+        },
+        .copy_path => {
+            const path = editor.path orelse return;
+            const absolute = try self.absolutePath(path);
+            defer self.allocator.free(absolute);
+            return self.clipboard.setText(absolute);
+        },
+        .close_others => for (self.editors.items, 0..) |other, i| {
+            if (i != index) try list.append(self.allocator, other);
+        },
+        .close_left => try list.appendSlice(self.allocator, self.editors.items[0..index]),
+        .close_right => try list.appendSlice(self.allocator, self.editors.items[index + 1 ..]),
+        .close_same_folder, .close_other_folders => {
+            const path = editor.path orelse return;
+            const dir = std.fs.path.dirname(path) orelse ".";
+            const same = tab_action == .close_same_folder;
+            if (same) try list.append(self.allocator, editor);
+            for (self.editors.items, 0..) |other, i| {
+                if (i == index) continue;
+                const other_path = other.path orelse continue;
+                const other_dir = std.fs.path.dirname(other_path) orelse ".";
+                if (try self.samePath(dir, other_dir) == same) try list.append(self.allocator, other);
+            }
+        },
+    }
+    try self.close_queue.appendSlice(self.allocator, list.items);
+    try self.continueCloseQueue();
+}
+
+/// Closes the queued tabs in turn; one with unsaved changes asks first,
+/// and Cancel skips it.
+fn continueCloseQueue(self: *App) !void {
+    while (self.close_queue.items.len > 0) {
+        const editor = self.close_queue.items[0];
+        const index = std.mem.indexOfScalar(*Editor, self.editors.items, editor) orelse {
+            _ = self.close_queue.orderedRemove(0);
+            continue;
+        };
+        if (editor.modified) {
+            self.setCurrent(index);
+            self.focus = .editor;
+            self.prompt = .{ .save_changes = .{ .editor = editor, .reason = .close_queue } };
+            return;
+        }
+        _ = self.close_queue.orderedRemove(0);
+        try self.removeEditor(index);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Menus
 // ---------------------------------------------------------------------------
+
+fn findAction(self: *App, find_action: FindPanel.Action) !void {
+    switch (find_action) {
+        .none => {},
+        .find_next => try self.findNext(false),
+        .replace => try self.replace(false),
+        .replace_all => try self.replace(true),
+        .close => self.hideFind(),
+    }
+}
+
+fn searchAction(self: *App, search_action: SearchPanel.Action) !void {
+    switch (search_action) {
+        .none => {},
+        .start => try self.startFileSearch(),
+        .cancel => self.cancelFileSearch(),
+        .current_folder => try self.searchCurrentFolder(),
+        .open => |index| try self.openSearchResult(index),
+    }
+}
 
 fn panelUsesAltKey(self: *App, key: Key) bool {
     if (key.codepoint > 0x7f) return false;
@@ -1250,6 +2194,14 @@ fn destroyEditor(self: *App, editor: *Editor) void {
         };
     }
     if (self.signature_tip) |tip| if (tip.editor == editor) self.hideSignatureTip();
+    if (std.mem.indexOfScalar(*Editor, self.close_queue.items, editor)) |i| _ = self.close_queue.orderedRemove(i);
+    switch (self.context_target) {
+        .tab => |tab| if (tab == editor) {
+            self.context_target = .none;
+            self.context_menu.hide();
+        },
+        else => {},
+    }
     self.closeDocument(editor);
     editor.deinit();
     self.allocator.destroy(editor);
@@ -1420,9 +2372,17 @@ fn answerPrompt(self: *App, key: Key) !void {
         .disk_modified => |editor| try self.answerDiskModified(key, editor),
         .disk_deleted => |editor| try self.answerDiskDeleted(key, editor),
         // A message box with OK.
-        .about => if (key.matchesAny(&.{ Key.enter, Key.kp_enter, Key.escape, Key.space, 'o' }, .{})) {
+        .about, .message => if (key.matchesAny(&.{ Key.enter, Key.kp_enter, Key.escape, Key.space, 'o' }, .{})) {
             self.prompt = null;
         },
+        // QMessageBox::question with No as the default button.
+        .confirm_file => |file_action| if (key.matches('y', .{})) {
+            self.prompt = null;
+            try self.removeConfirmed(file_action);
+        } else if (key.matchesAny(&.{ 'n', Key.escape, Key.enter, Key.kp_enter }, .{})) {
+            self.prompt = null;
+        },
+        .paste_conflict => try self.answerPasteConflict(key),
     }
 }
 
@@ -1576,6 +2536,11 @@ fn answerSaveChanges(self: *App, key: Key, editor: *Editor, reason: Then) !void 
     switch (answer) {
         .cancel => {
             if (reason == .quit) self.output.print(.info, "Quit canceled.", .{});
+            // EditorManager closes the other tabs of a tab menu item.
+            if (reason == .close_queue) {
+                _ = self.close_queue.orderedRemove(0);
+                try self.continueCloseQueue();
+            }
             return;
         },
         .save => {
@@ -1610,6 +2575,11 @@ fn continueAfterSave(self: *App, editor: *Editor, then: Then) !void {
         .quit => {
             self.quit_next = index + 1;
             self.continueQuit();
+        },
+        .close_queue => {
+            _ = self.close_queue.orderedRemove(0);
+            try self.removeEditor(index);
+            try self.continueCloseQueue();
         },
     }
 }
@@ -2642,6 +3612,7 @@ pub fn draw(self: *App, screen: vaxis.Window, arena: Allocator) !void {
     try self.drawBody(win, arena);
     self.updateMenuState();
     try self.menu_bar.draw(screen.child(.{ .height = 1 }), screen.child(.{ .y_off = 1, .height = screen.height -| 2 }), self.theme, arena);
+    try self.context_menu.draw(screen.child(.{ .height = screen.height -| 1 }), self.theme, arena);
     // A message box stays over the menus.
     if (self.prompt) |prompt| try self.drawPrompt(win.child(.{ .height = win.height -| 1 }), prompt, arena);
 }
@@ -2649,11 +3620,27 @@ pub fn draw(self: *App, screen: vaxis.Window, arena: Allocator) !void {
 fn drawBody(self: *App, win: vaxis.Window, arena: Allocator) !void {
     const status_height: u16 = 1;
     const content_height: u16 = win.height -| status_height;
-    const output_height: u16 = @min(12, content_height / 3);
     const find_height: u16 = if (self.find.visible) self.find.height() + 2 else 0;
+    // The sizes the user dragged the borders to, kept within what fits.
+    var output_height: u16 = self.bottom_height_setting orelse @min(12, content_height / 3);
+    output_height = @min(output_height, content_height -| find_height -| 3);
     const editor_height: u16 = content_height -| output_height -| find_height;
-    const tree_width: u16 = if (self.tree_visible) @min(32, win.width / 4) else 0;
+    var tree_width: u16 = 0;
+    if (self.tree_visible) {
+        tree_width = self.tree_width_setting orelse @min(32, win.width / 4);
+        tree_width = @min(tree_width, win.width -| 20);
+    }
     const editor_width: u16 = win.width -| tree_width;
+    self.layout = .{
+        .body = .of(win),
+        .tree = if (self.tree_visible) .{ .x = win.x_off, .y = win.y_off, .width = tree_width, .height = content_height } else null,
+        .tree_border = if (self.tree_visible and tree_width > 0) win.x_off + tree_width - 1 else null,
+        .editor = .{ .x = win.x_off + tree_width, .y = win.y_off, .width = editor_width, .height = editor_height },
+        .tabs = .{ .x = win.x_off + tree_width + 1, .y = win.y_off, .width = editor_width -| 2, .height = 1 },
+        .find = if (self.find.visible) .{ .x = win.x_off + tree_width, .y = win.y_off + editor_height, .width = editor_width, .height = find_height } else null,
+        .bottom = .{ .x = win.x_off + tree_width, .y = win.y_off + editor_height + find_height, .width = editor_width, .height = output_height },
+        .bottom_border = win.y_off + editor_height + find_height - 1,
+    };
 
     if (self.tree_visible) {
         const tree_win = self.panel(win, 0, 0, tree_width, content_height, " Folders ", .tree);
@@ -2700,6 +3687,7 @@ fn drawBody(self: *App, win: vaxis.Window, arena: Allocator) !void {
     if (self.build_menu.visible) try self.build_menu.draw(screen, self.theme, arena);
     if (self.options_dialog.visible) try self.options_dialog.draw(screen, self.theme, arena);
     if (self.path_prompt.visible) try self.path_prompt.draw(screen, self.theme, arena);
+    if (self.input_dialog.visible) try self.input_dialog.draw(screen, self.theme, arena);
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
 }
@@ -2723,19 +3711,25 @@ fn drawTabs(self: *App, row: vaxis.Window, arena: Allocator) !void {
         used += labels[first].len + 1;
     }
     const border = if (self.focus == .editor) self.theme.border_focused else self.theme.border;
+    self.tab_hits.clear();
     var col: u16 = 0;
     if (first > 0) {
         _ = row.printSegment(.{ .text = "<", .style = border }, .{ .wrap = .none });
+        self.tab_hits.add(.{ .x = row.x_off, .y = row.y_off, .width = 1, .height = 1 }, .previous);
         col = 1;
     }
     for (labels[first..], first..) |label, i| {
         if (col + label.len > row.width) {
-            if (col < row.width) _ = row.printSegment(.{ .text = ">", .style = border }, .{ .col_offset = row.width - 1, .wrap = .none });
+            if (col < row.width) {
+                _ = row.printSegment(.{ .text = ">", .style = border }, .{ .col_offset = row.width - 1, .wrap = .none });
+                self.tab_hits.add(.{ .x = row.x_off + row.width - 1, .y = row.y_off, .width = 1, .height = 1 }, .next);
+            }
             break;
         }
         var style = if (i == self.current) self.theme.selected else border;
         if (i == self.current) style.bold = true;
         const res = row.printSegment(.{ .text = label, .style = style }, .{ .col_offset = col, .wrap = .none });
+        self.tab_hits.add(.{ .x = row.x_off + col, .y = row.y_off, .width = @intCast(label.len), .height = 1 }, .{ .tab = i });
         col = res.col + 1;
     }
 }
@@ -2744,7 +3738,38 @@ fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) 
     var lines: [3][]const u8 = undefined;
     var line_count: usize = 1;
     var buttons: []const u8 = undefined;
+    var title: []const u8 = "";
     switch (prompt) {
+        .confirm_file => |file_action| {
+            switch (file_action) {
+                .delete_file => {
+                    title = "Delete File";
+                    lines[0] = "Are you sure that you want to permanently delete this file?";
+                },
+                .delete_folder => {
+                    title = "Delete Folder";
+                    lines[0] = "Are you sure that you want to permanently delete this folder and all of its contents?";
+                },
+                else => {
+                    title = "Move to Trash";
+                    lines[0] = "Are you sure that you want move to trash this item?";
+                },
+            }
+            lines[1] = self.prompt_path.items;
+            line_count = 2;
+            buttons = "[Y]es   [N]o";
+        },
+        .message => |message_title| {
+            title = message_title;
+            lines[0] = self.prompt_text.items;
+            buttons = "[O]K";
+        },
+        .paste_conflict => {
+            lines[0] = try std.fmt.allocPrint(arena, "An item \"{s}\" already exists in this location.", .{self.prompt_text.items});
+            lines[1] = "Do you want to replace it and move old item to trash?";
+            line_count = 2;
+            buttons = "[S]top   Keep [B]oth   Keep Both [A]ll   [R]eplace   Replace A[l]l";
+        },
         .save_changes => |question| {
             lines[0] = try std.fmt.allocPrint(arena, "Save changes to {s}?", .{question.editor.displayName()});
             buttons = "[S]ave   [N]o   [C]ancel";
@@ -2791,10 +3816,30 @@ fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) 
         .border = .{ .where = .all, .style = self.theme.border_focused },
     });
     box.clear();
+    if (title.len > 0) {
+        const top = area.child(.{ .x_off = (area.width - width) / 2 + 2, .y_off = (area.height - height) / 2, .width = width -| 4, .height = 1 });
+        _ = top.printSegment(.{ .text = try std.fmt.allocPrint(arena, " {s} ", .{title}), .style = self.theme.border_focused }, .{ .wrap = .none });
+    }
     for (lines[0..line_count], 0..) |line, i| {
         _ = box.printSegment(.{ .text = line }, .{ .row_offset = @intCast(i), .col_offset = 1, .wrap = .none });
     }
     _ = box.printSegment(.{ .text = buttons, .style = .{ .bold = true } }, .{ .row_offset = @intCast(line_count), .col_offset = 1, .wrap = .none });
+    // Each "[X]..." button answers as its key does.
+    self.prompt_hits.clear();
+    var rest_start: usize = 0;
+    while (rest_start < buttons.len) {
+        const end = std.mem.indexOfPos(u8, buttons, rest_start, "   ") orelse buttons.len;
+        const label = buttons[rest_start..end];
+        if (std.mem.indexOfScalar(u8, label, '[')) |open| if (open + 1 < label.len) {
+            self.prompt_hits.add(.{
+                .x = box.x_off + 1 + @as(i32, @intCast(rest_start)),
+                .y = box.y_off + @as(i32, @intCast(line_count)),
+                .width = @intCast(label.len),
+                .height = 1,
+            }, std.ascii.toLower(label[open + 1]));
+        };
+        rest_start = end + 3;
+    }
 }
 
 fn panel(self: *App, parent: vaxis.Window, x: u16, y: u16, width: u16, height: u16, title: []const u8, owner: Focus) vaxis.Window {

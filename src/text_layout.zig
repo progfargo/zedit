@@ -149,6 +149,22 @@ pub fn indexAtColumn(line: []const u8, target: usize, method: WidthMethod) usize
     return line.len;
 }
 
+/// QTextLine::xToCursor with FuzzyHit: the byte index of the cursor
+/// position nearest to screen column `target`, so a click on the right half
+/// of a wide character or a tab lands after it.
+pub fn cursorAtColumn(line: []const u8, target: usize, method: WidthMethod) usize {
+    var column: usize = 0;
+    var units = UnitIterator.init(line);
+    while (units.next()) |unit| {
+        const width = unit.width(line, column, method);
+        if (target < column + width) {
+            return if ((target - column) * 2 >= width and width > 1) unit.end else unit.start;
+        }
+        column += width;
+    }
+    return line.len;
+}
+
 /// Width of the unit starting at `index`, or 1 at the end of the line.
 pub fn widthAt(line: []const u8, index: usize, method: WidthMethod) usize {
     var column: usize = 0;

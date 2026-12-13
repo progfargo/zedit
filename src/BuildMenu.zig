@@ -14,6 +14,7 @@ const Clipboard = @import("Clipboard.zig");
 const BuildRunner = @import("BuildRunner.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -30,6 +31,10 @@ steps: std.ArrayList(Step) = .empty,
 selected: usize = 0,
 top: usize = 0,
 focus: Field = .list,
+/// Where the step list was drawn last, and whether the left button went
+/// down in a field.
+list_rect: mouse.Rect = .{},
+pressed_field: bool = false,
 build_args: LineEdit,
 run_args: LineEdit,
 /// The field values when the popup was opened, restored by Escape.
@@ -229,6 +234,49 @@ fn moveSelection(self: *BuildMenu, key: Key) void {
     self.scrollToSelection();
 }
 
+/// A click selects a step and a double click runs it; the fields take
+/// clicks and drags; the wheel scrolls the steps.
+pub fn handleMouse(self: *BuildMenu, e: mouse.Event) !Action {
+    const count = self.steps.items.len;
+    if (e.isWheel()) {
+        if (self.state != .loaded or !e.in(self.list_rect)) return .none;
+        const target = @as(isize, @intCast(self.top)) + e.wheelLines();
+        self.top = @min(count -| list_rows, @as(usize, @intCast(@max(0, target))));
+        return .none;
+    }
+    switch (e.kind) {
+        .press => {
+            self.pressed_field = false;
+            if (e.button != .left) return .none;
+            if (self.build_args.mousePress(e)) {
+                self.focus = .build_args;
+                self.pressed_field = true;
+            } else if (self.run_args.mousePress(e)) {
+                self.focus = .run_args;
+                self.pressed_field = true;
+            } else if (self.stepAt(e)) |index| {
+                self.focus = .list;
+                self.selected = index;
+                if (e.clicks == 2) return self.handleKey(.{ .codepoint = Key.enter });
+            }
+        },
+        .drag => if (self.pressed_field) {
+            (if (self.focus == .build_args) &self.build_args else &self.run_args).mouseDrag(e);
+        } else if (self.stepAt(e)) |index| {
+            self.selected = index;
+        },
+        .release => self.pressed_field = false,
+        .motion => {},
+    }
+    return .none;
+}
+
+fn stepAt(self: BuildMenu, e: mouse.Event) ?usize {
+    if (self.state != .loaded or !e.in(self.list_rect)) return null;
+    const index = self.top + @as(usize, @intCast(e.y(self.list_rect)));
+    return if (index < self.steps.items.len) index else null;
+}
+
 fn scrollToSelection(self: *BuildMenu) void {
     if (self.selected < self.top) self.top = self.selected;
     if (self.selected >= self.top + list_rows) self.top = self.selected + 1 - list_rows;
@@ -260,6 +308,7 @@ pub fn draw(self: *BuildMenu, area: vaxis.Window, theme: Theme, arena: Allocator
     _ = title_row.printSegment(.{ .text = " Build ", .style = theme.border_focused }, .{ .wrap = .none });
 
     const list = box.child(.{ .height = rows });
+    self.list_rect = .of(list);
     switch (self.state) {
         .loading => _ = list.printSegment(.{ .text = "Listing the build steps (zig build -l)...", .style = theme.line_number }, .{ .wrap = .none }),
         .failed => try drawListing(list, self.listing.items, theme, arena),

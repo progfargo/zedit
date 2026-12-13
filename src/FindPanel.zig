@@ -16,6 +16,7 @@ const Clipboard = @import("Clipboard.zig");
 const Regex = @import("Regex.zig");
 const search = @import("search.zig");
 const Theme = @import("theme.zig").Theme;
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -39,6 +40,13 @@ wrap_around: bool = true,
 finder: ?search.Finder = null,
 status: std.ArrayList(u8) = .empty,
 status_kind: StatusKind = .normal,
+/// The check boxes as drawn last, and the part the left button went down
+/// on.
+hits: mouse.Hits(Option, 8) = .{},
+pressed: ?Pressed = null,
+
+const Option = enum { word, case, regex, wrap, replace };
+const Pressed = union(enum) { field, option: Option };
 
 pub const Field = enum { find, replace };
 pub const StatusKind = enum { normal, failure };
@@ -166,6 +174,50 @@ pub fn handleKey(self: *FindPanel, key: Key) !Action {
     return .none;
 }
 
+/// A press, a drag or a release in the panel (or after a press in it).
+/// QCheckBox toggles when the button is released over it.
+pub fn handleMouse(self: *FindPanel, e: mouse.Event) !Action {
+    switch (e.kind) {
+        .press => {
+            if (e.button != .left) return .none;
+            self.pressed = null;
+            if (self.find_field.mousePress(e)) {
+                self.field = .find;
+                self.pressed = .field;
+            } else if (self.replace_mode and self.replace_field.mousePress(e)) {
+                self.field = .replace;
+                self.pressed = .field;
+            } else if (self.hits.at(e)) |option| {
+                self.pressed = .{ .option = option };
+            }
+        },
+        .drag => if (self.pressed) |pressed| if (pressed == .field) self.focusedField().mouseDrag(e),
+        .release => {
+            const pressed = self.pressed orelse return .none;
+            self.pressed = null;
+            switch (pressed) {
+                .field => {},
+                .option => |option| if (self.hits.at(e) == option) return self.toggleOption(option),
+            }
+        },
+        .motion => {},
+    }
+    return .none;
+}
+
+fn toggleOption(self: *FindPanel, option: Option) !Action {
+    return switch (option) {
+        .word => self.toggle(&self.match_word),
+        .case => self.toggle(&self.match_case),
+        .regex => self.toggle(&self.regex),
+        .wrap => self.toggle(&self.wrap_around),
+        .replace => {
+            self.setReplaceMode(!self.replace_mode);
+            return .none;
+        },
+    };
+}
+
 fn toggle(self: *FindPanel, option: *bool) !Action {
     option.* = !option.*;
     try self.optionChanged();
@@ -200,13 +252,14 @@ pub fn draw(self: *FindPanel, win: vaxis.Window, theme: Theme, focused: bool) vo
     }
 
     // Options and status.
-    const options = [_]struct { on: bool, long: []const u8, short: []const u8 }{
-        .{ .on = self.match_word, .long = "Whole word Alt+W", .short = "Word" },
-        .{ .on = self.match_case, .long = "Match case Alt+C", .short = "Case" },
-        .{ .on = self.regex, .long = "Regex Alt+R", .short = "Regex" },
-        .{ .on = self.wrap_around, .long = "Wrap Alt+A", .short = "Wrap" },
-        .{ .on = self.replace_mode, .long = "Replace Alt+H", .short = "Repl" },
+    const options = [_]struct { on: bool, long: []const u8, short: []const u8, id: Option }{
+        .{ .on = self.match_word, .long = "Whole word Alt+W", .short = "Word", .id = .word },
+        .{ .on = self.match_case, .long = "Match case Alt+C", .short = "Case", .id = .case },
+        .{ .on = self.regex, .long = "Regex Alt+R", .short = "Regex", .id = .regex },
+        .{ .on = self.wrap_around, .long = "Wrap Alt+A", .short = "Wrap", .id = .wrap },
+        .{ .on = self.replace_mode, .long = "Replace Alt+H", .short = "Repl", .id = .replace },
     };
+    self.hits.clear();
     var long_width: usize = 0;
     for (options) |o| long_width += o.long.len + 6;
     const use_long = long_width + self.status.items.len + 2 <= win.width;
@@ -216,6 +269,7 @@ pub fn draw(self: *FindPanel, win: vaxis.Window, theme: Theme, focused: bool) vo
         const label = if (use_long) o.long else o.short;
         const res = win.printSegment(.{ .text = box }, .{ .row_offset = row, .col_offset = col, .wrap = .none });
         const res2 = win.printSegment(.{ .text = label }, .{ .row_offset = row, .col_offset = res.col, .wrap = .none });
+        self.hits.add(.{ .x = win.x_off + col, .y = win.y_off + row, .width = res2.col -| col, .height = 1 }, o.id);
         col = res2.col + 2;
     }
     // The status goes at the end of the options row, or over the hints of

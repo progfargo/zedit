@@ -6,11 +6,18 @@
 //! `rows` points into `roots` and the `children` lists of loaded
 //! directories. Those change only in `refresh`, `addFolder` and
 //! `closeFolder`, which rebuild `rows` afterwards.
+//!
+//! The mouse works as on a QTreeView: a click selects a row, a click on a
+//! folder's arrow opens or closes it, a double click opens a file
+//! (MultiFolderWindow::doubleClickedFolderView) or a folder, the wheel
+//! scrolls, and a right click selects the row and asks for its context
+//! menu.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
 const Theme = @import("theme.zig").Theme;
 const text_layout = @import("text_layout.zig");
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -25,6 +32,11 @@ selected: usize = 0,
 scroll: usize = 0,
 /// Rows per page for Page Up/Down; updated on every draw.
 page_size: usize = 1,
+/// False after the wheel scrolled the selection out of view; the next
+/// change of the selection brings it back.
+follow_selection: bool = true,
+/// Where the rows were drawn last.
+rect: mouse.Rect = .{},
 
 pub const Node = struct {
     name: []u8,
@@ -61,6 +73,8 @@ pub const Action = union(enum) {
     none,
     /// Owned by the tree.
     open_file: []const u8,
+    /// A right click: on a row (selected now), or on no row.
+    context_menu: ?*Node,
 };
 
 pub fn init(allocator: Allocator) FileTree {
@@ -222,8 +236,85 @@ fn addVisibleChildren(self: *FileTree, node: *Node) Allocator.Error!void {
     }
 }
 
+/// Whether `node` is one of the open folders.
+pub fn isRoot(self: FileTree, node: *const Node) bool {
+    for (self.roots.items) |root| {
+        if (root == node) return true;
+    }
+    return false;
+}
+
+/// The open folder with the path `path`, as it was opened.
+pub fn rootIndex(self: FileTree, path: []const u8) ?usize {
+    for (self.roots.items, 0..) |root, i| {
+        if (std.mem.eql(u8, root.path, path)) return i;
+    }
+    return null;
+}
+
+/// The row under the event, if any.
+fn rowAt(self: FileTree, e: mouse.Event) ?usize {
+    if (!e.in(self.rect)) return null;
+    const index = self.scroll + @as(usize, @intCast(e.y(self.rect)));
+    return if (index < self.rows.items.len) index else null;
+}
+
+pub fn handleMouse(self: *FileTree, io: std.Io, e: mouse.Event) !Action {
+    if (e.isWheel()) {
+        const lines = e.wheelLines();
+        if (lines == 0) return .none;
+        const max_scroll = self.rows.items.len -| self.page_size;
+        const target = @as(isize, @intCast(self.scroll)) + lines;
+        self.scroll = @min(max_scroll, @as(usize, @intCast(@max(0, target))));
+        self.follow_selection = false;
+        return .none;
+    }
+    switch (e.kind) {
+        .press => {},
+        // Dragging moves the current row, as in a single-selection view.
+        .drag => {
+            if (e.button == .left) if (self.rowAt(e)) |index| self.select(index);
+            return .none;
+        },
+        .release, .motion => return .none,
+    }
+    const index = self.rowAt(e) orelse {
+        return if (e.button == .right) .{ .context_menu = null } else .none;
+    };
+    const node = self.rows.items[index];
+    switch (e.button) {
+        .left => {
+            self.select(index);
+            const marker_col: i32 = @intCast(@min(node.depth * 2, self.rect.width));
+            const on_marker = node.kind == .directory and e.x(self.rect) >= marker_col and e.x(self.rect) < marker_col + 2;
+            // QTreeView: the press on the arrow opens or closes the
+            // directory, and a double click there does nothing more.
+            if (on_marker) {
+                if (e.clicks != 2) try self.setExpanded(io, node, !node.expanded);
+            } else if (e.clicks == 2) {
+                switch (node.kind) {
+                    .file => return .{ .open_file = node.path },
+                    .directory => try self.setExpanded(io, node, !node.expanded),
+                }
+            }
+        },
+        .right => {
+            self.select(index);
+            return .{ .context_menu = node };
+        },
+        else => {},
+    }
+    return .none;
+}
+
+fn select(self: *FileTree, index: usize) void {
+    self.selected = index;
+    self.follow_selection = true;
+}
+
 pub fn handleKey(self: *FileTree, io: std.Io, key: Key) !Action {
     if (self.rows.items.len == 0) return .none;
+    self.follow_selection = true;
     const node = self.rows.items[self.selected];
 
     if (key.matchesAny(&.{ Key.up, Key.kp_up }, .{})) {
@@ -342,11 +433,15 @@ fn selectParent(self: *FileTree) void {
 }
 
 pub fn draw(self: *FileTree, win: vaxis.Window, theme: Theme, focused: bool) void {
+    self.rect = .of(win);
     if (win.height == 0) return;
     self.page_size = win.height;
 
-    if (self.selected < self.scroll) self.scroll = self.selected;
-    if (self.selected >= self.scroll + win.height) self.scroll = self.selected - win.height + 1;
+    if (self.follow_selection) {
+        if (self.selected < self.scroll) self.scroll = self.selected;
+        if (self.selected >= self.scroll + win.height) self.scroll = self.selected - win.height + 1;
+    }
+    self.scroll = @min(self.scroll, self.rows.items.len -| win.height);
 
     var screen_row: u16 = 0;
     while (screen_row < win.height) : (screen_row += 1) {
@@ -431,6 +526,58 @@ test "refresh keeps expanded directories and the selection" {
     try rowPaths(&tree, root, &paths);
     try testing.expectEqualStrings("/+a+a/b+a/b/new.zig a/b/x.zig c.zig m.zig ", paths.items);
     try testing.expectEqualStrings("m.zig", tree.rows.items[tree.selected].name);
+}
+
+fn mouseAt(col: i32, row: i32, button: mouse.Button, clicks: u8) mouse.Event {
+    return .{ .col = col, .row = row, .button = button, .kind = .press, .clicks = clicks };
+}
+
+test "the mouse selects, opens and closes rows, and asks for the context menu" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/x.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.zig", .data = "" });
+
+    const root = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(root);
+    var tree = FileTree.init(testing.allocator);
+    defer tree.deinit();
+    try tree.addFolder(io, root);
+    tree.rect = .{ .x = 10, .y = 5, .width = 20, .height = 10 };
+    tree.page_size = 10;
+    var paths: std.ArrayList(u8) = .empty;
+    defer paths.deinit(testing.allocator);
+
+    // Row 1 is "a": its arrow is at columns 2 and 3.
+    _ = try tree.handleMouse(io, mouseAt(12, 6, .left, 1));
+    try rowPaths(&tree, root, &paths);
+    try testing.expectEqualStrings("/+a+a/x.zig m.zig ", paths.items);
+    try testing.expectEqual(@as(usize, 1), tree.selected);
+    // The double click's second press on the arrow changes nothing.
+    _ = try tree.handleMouse(io, mouseAt(12, 6, .left, 2));
+    try rowPaths(&tree, root, &paths);
+    try testing.expectEqualStrings("/+a+a/x.zig m.zig ", paths.items);
+    // A double click on the name closes it.
+    _ = try tree.handleMouse(io, mouseAt(16, 6, .left, 1));
+    _ = try tree.handleMouse(io, mouseAt(16, 6, .left, 2));
+    try rowPaths(&tree, root, &paths);
+    try testing.expectEqualStrings("/+a m.zig ", paths.items);
+
+    // A double click on a file opens it.
+    try testing.expect(try tree.handleMouse(io, mouseAt(16, 7, .left, 1)) == .none);
+    const open = try tree.handleMouse(io, mouseAt(16, 7, .left, 2));
+    try testing.expect(std.mem.endsWith(u8, open.open_file, "/m.zig"));
+
+    // The right button selects the row; below the rows it asks for the
+    // menu without one.
+    const menu = try tree.handleMouse(io, mouseAt(16, 6, .right, 1));
+    try testing.expect(menu.context_menu.? == tree.rows.items[1]);
+    try testing.expectEqual(@as(usize, 1), tree.selected);
+    try testing.expect((try tree.handleMouse(io, mouseAt(16, 12, .right, 1))).context_menu == null);
+    try testing.expect(try tree.handleMouse(io, mouseAt(16, 12, .left, 1)) == .none);
+    try testing.expectEqual(@as(usize, 1), tree.selected);
 }
 
 test "folders are added once and closed" {

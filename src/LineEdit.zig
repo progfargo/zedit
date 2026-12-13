@@ -2,12 +2,17 @@
 //! extends, a selection collapses to its side), Ctrl+Left/Right by word,
 //! Home/End, Backspace/Delete, Ctrl+Backspace/Delete by word, Ctrl+A, and
 //! Ctrl+C/X/V with the shared clipboard.
+//!
+//! The mouse places the cursor (Shift extends the selection), dragging
+//! selects, a double click selects a word and a triple click the whole
+//! text, as in QLineEdit.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
 const Clipboard = @import("Clipboard.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -22,6 +27,10 @@ clipboard: ?*Clipboard = null,
 /// First screen column shown.
 scroll: usize = 0,
 width_method: text_layout.WidthMethod = .wcwidth,
+/// Where the field was drawn last.
+rect: mouse.Rect = .{},
+/// The word a double click selected, which a drag extends by words.
+word_anchor: ?Range = null,
 
 pub const Result = enum {
     ignored,
@@ -198,7 +207,71 @@ fn isPrintable(text: []const u8) bool {
 }
 
 /// Draws the field into a one-row window, scrolled to show the cursor.
+/// The cursor position under the event's column, clamped to the field.
+fn positionAt(self: LineEdit, e: mouse.Event) usize {
+    const x = std.math.clamp(e.x(self.rect), 0, @as(i32, self.rect.width));
+    return text_layout.cursorAtColumn(self.text.items, self.scroll + @as(usize, @intCast(x)), self.width_method);
+}
+
+/// A press in the field; false if it is not over the field.
+pub fn mousePress(self: *LineEdit, e: mouse.Event) bool {
+    if (!e.in(self.rect)) return false;
+    if (e.button != .left) return true;
+    const position = self.positionAt(e);
+    self.word_anchor = null;
+    switch (e.clicks) {
+        1 => _ = self.moveTo(position, e.shift),
+        2 => {
+            const word = wordAt(self.text.items, position);
+            self.anchor = word.start;
+            self.cursor = word.end;
+            self.word_anchor = word;
+        },
+        else => self.selectAll(),
+    }
+    return true;
+}
+
+/// Moving with the button held after a press in the field.
+pub fn mouseDrag(self: *LineEdit, e: mouse.Event) void {
+    const position = self.positionAt(e);
+    if (self.word_anchor) |word| {
+        const other = wordAt(self.text.items, position);
+        if (position < word.start) {
+            self.anchor = word.end;
+            self.cursor = other.start;
+        } else {
+            self.anchor = word.start;
+            self.cursor = @max(word.end, other.end);
+        }
+        return;
+    }
+    if (self.anchor == null) self.anchor = self.cursor;
+    self.cursor = position;
+}
+
+/// The word around `position`, or the run of separators or blanks there.
+fn wordAt(text: []const u8, position: usize) Range {
+    const Class = enum { word, separator, blank };
+    const classOf = struct {
+        fn f(c: u8) Class {
+            if (text_layout.isBlank(c)) return .blank;
+            if (text_layout.isWordSeparator(c)) return .separator;
+            return .word;
+        }
+    }.f;
+    if (text.len == 0) return .{ .start = 0, .end = 0 };
+    const at = if (position < text.len) position else text.len - 1;
+    const class = classOf(text[at]);
+    var start = at;
+    while (start > 0 and classOf(text[start - 1]) == class) start -= 1;
+    var end = at + 1;
+    while (end < text.len and classOf(text[end]) == class) end += 1;
+    return .{ .start = start, .end = end };
+}
+
 pub fn draw(self: *LineEdit, win: vaxis.Window, theme: Theme, focused: bool) void {
+    self.rect = .of(win);
     if (win.width == 0) return;
     win.fill(.{ .style = theme.input });
     const text = self.text.items;

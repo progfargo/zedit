@@ -9,6 +9,7 @@ const vaxis = @import("vaxis");
 const Theme = @import("theme.zig").Theme;
 const text_layout = @import("text_layout.zig");
 const diagnostics = @import("diagnostics.zig");
+const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -30,6 +31,11 @@ selected: ?usize = null,
 top: usize = 0,
 /// Rows available for lines in the last draw.
 view_height: usize = 1,
+/// The first line shown after the wheel scrolled; null to show the
+/// selection or the newest output.
+pinned_top: ?usize = null,
+/// Where the lines were drawn last.
+lines_rect: mouse.Rect = .{},
 
 /// Must match the method libvaxis uses to measure graphemes on screen.
 width_method: text_layout.WidthMethod = .wcwidth,
@@ -162,8 +168,32 @@ pub fn setInputEnabled(self: *OutputPanel, enabled: bool) void {
     if (!enabled) self.input.clearRetainingCapacity();
 }
 
+/// The wheel scrolls; a click selects a line and a double click on a
+/// line with a location opens it (LiteBuild's dbclickBuildOutput).
+pub fn handleMouse(self: *OutputPanel, e: mouse.Event) ?Location {
+    const count = self.lines.items.len;
+    if (e.isWheel()) {
+        const lines = e.wheelLines();
+        const last_top = count -| self.view_height;
+        const target = @as(isize, @intCast(self.pinned_top orelse self.top)) + lines;
+        const top: usize = @min(last_top, @as(usize, @intCast(@max(0, target))));
+        // At the end it follows the output again.
+        self.pinned_top = if (top >= last_top and self.selected == null) null else top;
+        return null;
+    }
+    if (e.button != .left or (e.kind != .press and e.kind != .drag)) return null;
+    if (!e.in(self.lines_rect)) return null;
+    const index = self.top + @as(usize, @intCast(e.y(self.lines_rect)));
+    if (index >= count) return null;
+    self.selected = index;
+    self.pinned_top = null;
+    if (e.kind == .press and e.clicks == 2) return self.lines.items[index].location;
+    return null;
+}
+
 pub fn handleKey(self: *OutputPanel, key: Key) Allocator.Error!Action {
     const count = self.lines.items.len;
+    self.pinned_top = null;
 
     if (key.matchesAny(&.{ Key.up, Key.kp_up }, .{})) {
         if (count > 0) self.select((self.selected orelse count) -| 1);
@@ -231,6 +261,7 @@ pub fn nextProblem(self: *OutputPanel, forward: bool) ?Location {
         if (line.location) |location| {
             if (location.severity != .note) {
                 self.selected = index;
+                self.pinned_top = null;
                 return location;
             }
         }
@@ -245,7 +276,10 @@ pub fn draw(self: *OutputPanel, win: vaxis.Window, theme: Theme, focused: bool) 
     self.view_height = @max(height, 1);
     const count = self.lines.items.len;
 
-    if (self.selected) |selected| {
+    self.lines_rect = .of(win.child(.{ .height = @intCast(height) }));
+    if (self.pinned_top) |top| {
+        self.top = @min(top, count -| height);
+    } else if (self.selected) |selected| {
         if (selected < self.top) self.top = selected;
         if (selected >= self.top + height) self.top = selected + 1 - height;
     } else {
