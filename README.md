@@ -33,9 +33,20 @@ downloaded by `zig build`.
 | ↑ ↓ PgUp PgDn Home End | file tree | move the selection |
 | Enter | file tree | open a file, or expand/collapse a folder |
 | → ← | file tree | expand / collapse; ← on a file selects its folder |
-| arrows, Home, End, PgUp, PgDn | editor | move the cursor |
-| Enter | editor | new line, keeping the indentation |
-| Tab | editor | indent (tab or spaces, matching the file) |
+| arrows, End, PgUp, PgDn | editor | move the cursor |
+| Home | editor | first non-blank character, then column 0 |
+| Ctrl+↑ / Ctrl+↓, Ctrl+PgUp / Ctrl+PgDn | editor | scroll without moving the cursor |
+| Enter, Shift+Enter | editor | new line with indentation (see Behavior) |
+| Ctrl+Enter / Ctrl+Shift+Enter | editor | insert a line after / before the current one |
+| Tab / Shift+Tab | editor | indent / unindent at the cursor |
+| Backspace | editor | after a space: unindent; otherwise delete one character |
+| Ctrl+Shift+K | editor | delete line |
+| Ctrl+Shift+D | editor | duplicate line |
+| Ctrl+Shift+↑ / ↓ | editor | move line up / down |
+| Ctrl+Alt+↑ / ↓ | editor | copy line up / down |
+| Ctrl+J | editor | join with the next line |
+| Ctrl+/ | editor | toggle a `//` comment |
+| Ctrl+E | editor | go to the matching bracket |
 | ↑ ↓ PgUp PgDn Home End | output | select a line |
 | Enter | output | open the selected error location, or send the input line |
 | typing, Ctrl+D | output | input for a running program; Ctrl+D closes its stdin |
@@ -49,8 +60,17 @@ downloaded by `zig build`.
   bytes are kept unchanged.
 - **Line endings:** LF and CRLF files are detected and preserved; new lines use
   the file's style.
-- **Indentation:** Tab inserts a tab or spaces to the next tab stop, detected
-  from the file. Makefiles always use tabs.
+- **Indentation:** tabs or 4-space units, detected from the file (Makefiles
+  always use tabs). As in LiteIDE, Tab inserts one unit wherever the cursor
+  is; Enter keeps the indentation before the cursor rounded down to whole
+  units, adds one after a line ending in `{` or `(`, and Enter between `{}`
+  or `()` puts the closing bracket on its own line.
+- **Line commands and brackets:** follow LiteIDE's editor actions. Ctrl+E
+  ignores brackets in strings and comments. Ctrl+/ puts Zig comments after
+  the indentation with a space (as LiteIDE does for Go) and C/C++ comments at
+  column 0. Ctrl+Shift+Enter on the first line inserts an empty line above
+  (LiteIDE inserts below there). Keys with Ctrl+Shift+letter need a terminal
+  with the kitty keyboard protocol; other terminals send them as Ctrl+letter.
 - **Paste:** bracketed paste inserts text verbatim (no auto-indent).
 - **Saving:** atomic (temporary file, sync, rename) with the original
   permissions and owner. Symlinks are followed and the target is written.
