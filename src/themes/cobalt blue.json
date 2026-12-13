@@ -1,0 +1,84 @@
+{
+  "name": "Cobalt blue",
+  "comment": "Based on the colors of Ubuntu's GEdit\nvcrobe@gmail.com",
+  "styles": {
+    "Text": {
+      "foreground": "#BBBBBB",
+      "background": "#001B33"
+    },
+    "Extra": {
+      "foreground": "#008B8B",
+      "background": "#111111"
+    },
+    "Selection": {
+      "background": "#505050"
+    },
+    "CurrentLine": {
+      "background": "#003B70"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#C0C0C0"
+    },
+    "Keyword": {
+      "foreground": "#FF9D04"
+    },
+    "DataType": {
+      "foreground": "#80FFBB"
+    },
+    "Decimal": {
+      "foreground": "#00FFFF"
+    },
+    "BaseN": {
+      "foreground": "#FF55FF"
+    },
+    "Float": {
+      "foreground": "#FF55FF"
+    },
+    "Char": {
+      "foreground": "#55FF55"
+    },
+    "String": {
+      "foreground": "#38D81B"
+    },
+    "Comment": {
+      "foreground": "#0088FF"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FFFF55"
+    },
+    "Function": {
+      "foreground": "#FFFF55"
+    },
+    "RegionMarker": {
+      "foreground": "#BBBBBB"
+    },
+    "Symbol": {
+      "foreground": "#BBBBBB"
+    },
+    "BuiltinFunc": {
+      "foreground": "#AA00AA"
+    },
+    "Predeclared": {
+      "foreground": "#FF0040"
+    },
+    "FuncDecl": {
+      "foreground": "#FFFFFF"
+    },
+    "Placeholder": {
+      "foreground": "#A75454"
+    },
+    "ToDo": {
+      "foreground": "#5555FF",
+      "bold": true
+    }
+  }
+}

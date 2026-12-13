@@ -1,0 +1,84 @@
+{
+  "name": "Vim (dark)",
+  "comment": "Based on the default vim theme for a dark background, Linux console colors.",
+  "styles": {
+    "Text": {
+      "foreground": "#BBBBBB",
+      "background": "#000000"
+    },
+    "Extra": {
+      "foreground": "#008B8B",
+      "background": "#000000"
+    },
+    "Selection": {
+      "background": "#666666"
+    },
+    "CurrentLine": {
+      "background": "#212628"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#C0C0C0"
+    },
+    "Keyword": {
+      "foreground": "#FFFF55"
+    },
+    "DataType": {
+      "foreground": "#55FF55"
+    },
+    "Decimal": {
+      "foreground": "#800080"
+    },
+    "BaseN": {
+      "foreground": "#FF55FF"
+    },
+    "Float": {
+      "foreground": "#FF55FF"
+    },
+    "Char": {
+      "foreground": "#FF0055"
+    },
+    "String": {
+      "foreground": "#FF55FF"
+    },
+    "Comment": {
+      "foreground": "#55FFFF"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#FFFF55"
+    },
+    "RegionMarker": {
+      "foreground": "#BBBBBB"
+    },
+    "Symbol": {
+      "foreground": "#BBBBBB"
+    },
+    "BuiltinFunc": {
+      "foreground": "#FFFF55"
+    },
+    "Predeclared": {
+      "foreground": "#FFFF55"
+    },
+    "FuncDecl": {
+      "foreground": "#BBBBBB"
+    },
+    "Placeholder": {
+      "foreground": "#55FF55"
+    },
+    "ToDo": {
+      "foreground": "#5555FF",
+      "bold": true
+    }
+  }
+}

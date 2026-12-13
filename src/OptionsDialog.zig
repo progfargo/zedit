@@ -3,9 +3,10 @@
 //! dialog works on a copy; OK and Apply hand it to the owner.
 //!
 //! Keys: Tab and Shift+Tab move between the page list, the options and the
-//! buttons; arrows move within them. Space or Enter toggles a check box,
-//! Enter edits a number or a command's keys (Enter keeps the text, Escape
-//! drops it). Escape closes the dialog as Cancel does.
+//! buttons; arrows move within them. Space or Enter toggles a check box or
+//! picks a color scheme, Enter edits a number or a command's keys (Enter
+//! keeps the text, Escape drops it). Escape closes the dialog as Cancel
+//! does.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -14,6 +15,7 @@ const LineEdit = @import("LineEdit.zig");
 const Keymap = @import("Keymap.zig");
 const Settings = @import("Settings.zig");
 const Clipboard = @import("Clipboard.zig");
+const text_layout = @import("text_layout.zig");
 const Key = vaxis.Key;
 const Allocator = std.mem.Allocator;
 
@@ -24,12 +26,15 @@ pub const Values = struct {
     general: Settings.General,
     output: Settings.Output,
     language_servers: Settings.LanguageServers,
+    /// One of `scheme_ids`, or the owner's string until another is picked.
+    color_scheme: []const u8,
     keymap: Keymap,
 };
 
 pub const Page = enum {
     general,
     editor,
+    color_style,
     build,
     language_servers,
     keyboard,
@@ -38,6 +43,7 @@ pub const Page = enum {
         return switch (page) {
             .general => "General",
             .editor => "Editor",
+            .color_style => "Color Style",
             .build => "Build",
             .language_servers => "Language Servers",
             .keyboard => "Keyboard",
@@ -50,6 +56,7 @@ const Region = enum { pages, content, buttons };
 const Button = enum {
     reset,
     reset_all,
+    edit,
     ok,
     cancel,
     apply,
@@ -58,6 +65,7 @@ const Button = enum {
         return switch (button) {
             .reset => "Reset",
             .reset_all => "Reset All",
+            .edit => "Edit",
             .ok => "OK",
             .cancel => "Cancel",
             .apply => "Apply",
@@ -67,6 +75,10 @@ const Button = enum {
 
 const Row = union(enum) {
     header: []const u8,
+    /// Not selectable.
+    note: []const u8,
+    /// An index into `scheme_ids`.
+    scheme: usize,
     check: struct { label: []const u8, value: *bool },
     number: struct { label: []const u8, value: *u8 },
 };
@@ -76,6 +88,8 @@ pub const Result = union(enum) {
     close,
     /// Apply, or OK when `close` is set.
     apply: struct { close: bool },
+    /// Edit on the Color Style page: OK, then the scheme's file opens.
+    edit_scheme,
 };
 
 allocator: Allocator,
@@ -93,6 +107,10 @@ input: LineEdit,
 message: std.ArrayList(u8) = .empty,
 message_is_error: bool = false,
 page_height: usize = 10,
+/// The color schemes to pick from; owned.
+scheme_ids: [][]u8 = &.{},
+/// Why schemes do not apply in this terminal, if they do not.
+scheme_note: ?[]const u8 = null,
 
 pub fn init(allocator: Allocator) OptionsDialog {
     return .{ .allocator = allocator, .input = .init(allocator) };
@@ -101,6 +119,21 @@ pub fn init(allocator: Allocator) OptionsDialog {
 pub fn deinit(self: *OptionsDialog) void {
     self.input.deinit();
     self.message.deinit(self.allocator);
+    self.freeSchemes();
+}
+
+fn freeSchemes(self: *OptionsDialog) void {
+    for (self.scheme_ids) |id| self.allocator.free(id);
+    self.allocator.free(self.scheme_ids);
+    self.scheme_ids = &.{};
+}
+
+/// Takes the list of color schemes (allocated with the dialog's
+/// allocator).
+pub fn setSchemes(self: *OptionsDialog, ids: [][]u8, note: ?[]const u8) void {
+    self.freeSchemes();
+    self.scheme_ids = ids;
+    self.scheme_note = note;
 }
 
 pub fn setClipboard(self: *OptionsDialog, clipboard: *Clipboard) void {
@@ -155,6 +188,11 @@ fn rows(self: *OptionsDialog, out: *std.ArrayList(Row)) !void {
             .{ .header = "Build Output" },
             .{ .check = .{ .label = "Clear the output before each command", .value = &self.values.output.auto_clear } },
         }),
+        .color_style => {
+            try out.append(self.allocator, .{ .header = "Color Style" });
+            if (self.scheme_note) |note| try out.append(self.allocator, .{ .note = note });
+            for (0..self.scheme_ids.len) |i| try out.append(self.allocator, .{ .scheme = i });
+        },
         .language_servers => try out.appendSlice(self.allocator, &.{
             .{ .header = "Language Servers" },
             .{ .check = .{ .label = "Show diagnostics from language servers", .value = &self.values.language_servers.show_diagnostics } },
@@ -176,7 +214,11 @@ fn selectable(self: *OptionsDialog, index: usize) bool {
     var list: std.ArrayList(Row) = .empty;
     defer list.deinit(self.allocator);
     self.rows(&list) catch return false;
-    return index < list.items.len and list.items[index] != .header;
+    if (index >= list.items.len) return false;
+    return switch (list.items[index]) {
+        .header, .note => false,
+        else => true,
+    };
 }
 
 fn firstRow(self: *OptionsDialog) usize {
@@ -205,7 +247,11 @@ fn moveRow(self: *OptionsDialog, step: isize, count_steps: usize) void {
 }
 
 fn buttons(self: OptionsDialog) []const Button {
-    return if (self.page == .keyboard) &.{ .reset, .reset_all, .ok, .cancel, .apply } else &.{ .ok, .cancel, .apply };
+    return switch (self.page) {
+        .keyboard => &.{ .reset, .reset_all, .ok, .cancel, .apply },
+        .color_style => &.{ .edit, .ok, .cancel, .apply },
+        else => &.{ .ok, .cancel, .apply },
+    };
 }
 
 fn setMessage(self: *OptionsDialog, is_error: bool, comptime format: []const u8, args: anytype) void {
@@ -274,6 +320,8 @@ fn switchPage(self: *OptionsDialog, page: Page) void {
 fn press(self: *OptionsDialog, button: Button) !Result {
     switch (button) {
         .ok => return .{ .apply = .{ .close = true } },
+        // LiteEditorOption::editStyleFile, for the scheme picked.
+        .edit => return .edit_scheme,
         .apply => return .{ .apply = .{ .close = false } },
         .cancel => return .close,
         // LiteAppOption::resetShortcuts and resetAllShortcuts.
@@ -326,8 +374,9 @@ fn activate(self: *OptionsDialog, space: bool) !void {
     defer list.deinit(self.allocator);
     try self.rows(&list);
     switch (list.items[self.row]) {
-        .header => {},
+        .header, .note => {},
         .check => |check| check.value.* = !check.value.*,
+        .scheme => |index| self.values.color_scheme = self.scheme_ids[index],
         .number => |number| {
             if (space) return;
             const text = try std.fmt.allocPrint(self.allocator, "{d}", .{number.value.*});
@@ -478,6 +527,14 @@ fn drawRows(self: *OptionsDialog, content: vaxis.Window, theme: Theme, arena: Al
         const style: vaxis.Style = if (selected and !self.editing) theme.selected else .{};
         switch (list.items[index]) {
             .header => |text| _ = line.printSegment(.{ .text = text, .style = .{ .bold = true } }, .{ .wrap = .none }),
+            .note => |text| _ = line.printSegment(.{ .text = text, .style = theme.line_number }, .{ .col_offset = 2, .wrap = .none }),
+            .scheme => |scheme| {
+                if (selected) line.fill(.{ .style = style });
+                const id = self.scheme_ids[scheme];
+                const picked = std.mem.eql(u8, id, self.values.color_scheme);
+                const text = try std.fmt.allocPrint(arena, "  ({s}) {s}", .{ if (picked) "*" else " ", try text_layout.sanitize(arena, id) });
+                _ = line.printSegment(.{ .text = text, .style = style }, .{ .wrap = .none });
+            },
             .check => |check| {
                 if (selected) line.fill(.{ .style = style });
                 const text = try std.fmt.allocPrint(arena, "  [{s}] {s}", .{ if (check.value.*) "x" else " ", check.label });
@@ -550,7 +607,7 @@ fn typeText(dialog: *OptionsDialog, text: []const u8) !void {
 test "check boxes toggle and OK applies the copy" {
     var dialog: OptionsDialog = .init(testing.allocator);
     defer dialog.deinit();
-    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .language_servers = .{}, .keymap = .default });
+    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .language_servers = .{}, .color_scheme = "terminal", .keymap = .default });
     _ = try press_key(&dialog, Key.down, .{}); // Editor
     _ = try press_key(&dialog, Key.tab, .{});
     try testing.expectEqual(1, dialog.row); // the first check box, after the header
@@ -577,7 +634,7 @@ test "check boxes toggle and OK applies the copy" {
 test "keys are edited, checked and reset" {
     var dialog: OptionsDialog = .init(testing.allocator);
     defer dialog.deinit();
-    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .language_servers = .{}, .keymap = .default });
+    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .language_servers = .{}, .color_scheme = "terminal", .keymap = .default });
     dialog.switchPage(.keyboard);
     dialog.region = .content;
     dialog.row = @backingInt(Keymap.Command.duplicate);
@@ -593,4 +650,21 @@ test "keys are edited, checked and reset" {
     _ = try dialog.press(.reset);
     try testing.expect(dialog.values.keymap.bindings.get(.duplicate).eql(Keymap.defaultBindings(.duplicate)));
     try testing.expectEqual(Result.close, try press_key(&dialog, Key.escape, .{}));
+}
+
+test "a color scheme is picked and Edit asks for its file" {
+    var dialog: OptionsDialog = .init(testing.allocator);
+    defer dialog.deinit();
+    const ids = try testing.allocator.alloc([]u8, 2);
+    ids[0] = try testing.allocator.dupe(u8, "one-dark");
+    ids[1] = try testing.allocator.dupe(u8, "terminal");
+    dialog.setSchemes(ids, null);
+    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .language_servers = .{}, .color_scheme = "terminal", .keymap = .default });
+    dialog.switchPage(.color_style);
+    try testing.expectEqual(1, dialog.row); // after the header
+    dialog.region = .content;
+    _ = try press_key(&dialog, Key.space, .{});
+    try testing.expectEqualStrings("one-dark", dialog.values.color_scheme);
+    try testing.expectEqualSlices(Button, &.{ .edit, .ok, .cancel, .apply }, dialog.buttons());
+    try testing.expectEqual(Result.edit_scheme, try dialog.press(.edit));
 }

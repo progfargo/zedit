@@ -93,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
     vx.setPasteAllocator(gpa);
     try vx.setBracketedPaste(tty.writer(), true);
 
-    app.theme = Theme.select(vx.caps);
+    app.setBaseTheme(Theme.select(vx.caps));
     app.configureEditors(&app.clipboard, vx.caps.unicode);
     app.output.width_method = vx.caps.unicode;
     app.find.find_field.width_method = vx.caps.unicode;
@@ -147,6 +147,7 @@ test {
     _ = @import("Regex.zig");
     _ = @import("search.zig");
     _ = @import("lsp_text.zig");
+    _ = @import("ColorScheme.zig");
     _ = @import("BuildMenu.zig");
     _ = @import("LspClient.zig");
     _ = @import("Completion.zig");

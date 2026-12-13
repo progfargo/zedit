@@ -56,6 +56,8 @@ pub const Category = enum {
     normal,
     keyword,
     data_type,
+    /// A function or method named where it is used.
+    function,
     predeclared,
     builtin_func,
     func_decl,

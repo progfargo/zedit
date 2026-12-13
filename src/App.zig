@@ -31,6 +31,7 @@ const BuildMenu = @import("BuildMenu.zig");
 const LspClient = @import("LspClient.zig");
 const Completion = @import("Completion.zig");
 const lsp_text = @import("lsp_text.zig");
+const ColorScheme = @import("ColorScheme.zig");
 const MenuBar = @import("MenuBar.zig");
 const Keymap = @import("Keymap.zig");
 const Settings = @import("Settings.zig");
@@ -123,6 +124,13 @@ editor_options: Settings.EditorOptions = .{},
 general_options: Settings.General = .{},
 output_options: Settings.Output = .{},
 language_server_options: Settings.LanguageServers = .{},
+/// The palette the terminal allows; a color scheme goes on top of it
+/// with 24-bit color.
+base_theme: Theme = theme_module.basic16,
+/// Options > Color Style; owned.
+color_scheme: []u8 = &.{},
+/// Where edited schemes live, next to the settings file; owned.
+themes_dir: ?[]u8 = null,
 options_dialog: OptionsDialog,
 /// Where the settings are kept; null without a home folder. Owned.
 settings_path: ?[]u8 = null,
@@ -336,6 +344,8 @@ pub fn deinit(self: *App) void {
     self.hideSignatureTip();
     self.options_dialog.deinit();
     if (self.settings_path) |path| self.allocator.free(path);
+    if (self.themes_dir) |dir| self.allocator.free(dir);
+    self.allocator.free(self.color_scheme);
     for (self.project_args.items) |args| args.deinit(self.allocator);
     self.project_args.deinit(self.allocator);
     if (self.build_project) |folder| self.allocator.free(folder);
@@ -393,6 +403,9 @@ pub fn afterEvent(self: *App) void {
     }
     self.syncLsp() catch |err| {
         self.output.print(.err, "Language server: {s}", .{@errorName(err)});
+    };
+    self.checkSchemeSaves() catch |err| {
+        self.output.print(.err, "Color scheme: {s}", .{@errorName(err)});
     };
     self.syncWatches() catch |err| {
         self.output.print(.err, "Watching files failed: {s}", .{@errorName(err)});
@@ -476,6 +489,11 @@ fn dispatchKey(self: *App, key: Key) !void {
             .apply => |apply| {
                 self.applyOptions(self.options_dialog.values);
                 if (apply.close) self.options_dialog.hide();
+            },
+            .edit_scheme => {
+                self.applyOptions(self.options_dialog.values);
+                self.options_dialog.hide();
+                try self.editColorScheme(self.color_scheme);
             },
         }
         return;
@@ -658,13 +676,7 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
         .next_tab => self.switchTab(true),
         .previous_tab => self.switchTab(false),
         .next_panel => self.focus = self.nextFocus(),
-        .options => self.options_dialog.show(.{
-            .editor = self.editor_options,
-            .general = self.general_options,
-            .output = self.output_options,
-            .language_servers = self.language_server_options,
-            .keymap = self.keymap,
-        }),
+        .options => try self.showOptions(),
         .next_error => try self.jumpToProblem(true),
         .previous_error => try self.jumpToProblem(false),
 
@@ -703,6 +715,20 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
     }
 }
 
+fn showOptions(self: *App) !void {
+    const ids = try ColorScheme.listIds(self.allocator, self.io, self.themes_dir);
+    const truecolor = std.mem.eql(u8, self.base_theme.name, theme_module.truecolor.name);
+    self.options_dialog.setSchemes(ids, if (truecolor) null else "This terminal has no 24-bit color, so its own palette is used.");
+    self.options_dialog.show(.{
+        .editor = self.editor_options,
+        .general = self.general_options,
+        .output = self.output_options,
+        .language_servers = self.language_server_options,
+        .color_scheme = self.color_scheme,
+        .keymap = self.keymap,
+    });
+}
+
 fn setCompletionOptions(self: *App) void {
     self.completion.fuzzy = self.editor_options.completion_fuzzy;
     self.completion.case_sensitive = self.editor_options.completion_case_sensitive;
@@ -714,6 +740,10 @@ fn applyOptions(self: *App, values: OptionsDialog.Values) void {
     self.general_options = values.general;
     self.output_options = values.output;
     self.language_server_options = values.language_servers;
+    if (!std.mem.eql(u8, values.color_scheme, self.color_scheme)) {
+        self.setColorScheme(values.color_scheme) catch {};
+        self.applyColorScheme();
+    }
     // LiteIDE clears the marks when they are turned off.
     if (!self.language_server_options.show_diagnostics) {
         for (self.editors.items) |editor| editor.clearDiagnostics();
@@ -725,6 +755,76 @@ fn applyOptions(self: *App, values: OptionsDialog.Values) void {
 }
 
 // ---------------------------------------------------------------------------
+// Color schemes
+// ---------------------------------------------------------------------------
+
+fn setColorScheme(self: *App, id: []const u8) !void {
+    if (std.mem.eql(u8, id, self.color_scheme)) return;
+    const copy = try self.allocator.dupe(u8, id);
+    self.allocator.free(self.color_scheme);
+    self.color_scheme = copy;
+}
+
+/// The palette for the terminal's colors; main.zig sets it once the
+/// terminal has answered.
+pub fn setBaseTheme(self: *App, theme: Theme) void {
+    self.base_theme = theme;
+    self.theme = theme;
+    self.applyColorScheme();
+}
+
+/// EditorManager::loadColorStyleScheme: the scheme's colors go on the
+/// 24-bit palette; a scheme that cannot be read is reported and the
+/// colors stay as they were.
+fn applyColorScheme(self: *App) void {
+    _ = self.loadColorScheme();
+}
+
+/// False if the scheme could not be read.
+fn loadColorScheme(self: *App) bool {
+    if (!std.mem.eql(u8, self.base_theme.name, theme_module.truecolor.name)) {
+        self.theme = self.base_theme;
+        return true;
+    }
+    const parsed = ColorScheme.load(self.allocator, self.io, self.themes_dir, self.color_scheme) catch |err| {
+        self.output.print(.err, "Color scheme \"{s}\": {s}", .{ self.color_scheme, @errorName(err) });
+        return false;
+    };
+    defer parsed.deinit();
+    self.theme = ColorScheme.apply(self.base_theme, parsed.value);
+    return true;
+}
+
+/// Options > Color Style > Edit: the scheme's file opens in the editor
+/// (LiteEditorOption::editStyleFile); a built-in scheme is copied first.
+fn editColorScheme(self: *App, id: []const u8) !void {
+    const dir = self.themes_dir orelse {
+        self.output.print(.err, "No folder for color schemes: neither XDG_CONFIG_HOME nor HOME is set.", .{});
+        return;
+    };
+    const path = ColorScheme.editablePath(self.allocator, self.io, dir, id) catch |err| {
+        self.output.print(.err, "Copying the color scheme \"{s}\" to {s} failed: {s}", .{ id, dir, @errorName(err) });
+        return;
+    };
+    defer self.allocator.free(path);
+    _ = try self.openFile(path);
+}
+
+/// After a save: the file of the color scheme in use applies at once.
+fn checkSchemeSaves(self: *App) !void {
+    for (self.editors.items) |editor| {
+        if (editor.saves == editor.scheme_saves_seen) continue;
+        editor.scheme_saves_seen = editor.saves;
+        const dir = self.themes_dir orelse continue;
+        const path = editor.path orelse continue;
+        const scheme_path = try ColorScheme.userPath(self.allocator, dir, self.color_scheme);
+        defer self.allocator.free(scheme_path);
+        if (!try self.samePath(path, scheme_path)) continue;
+        if (self.loadColorScheme()) self.output.print(.info, "Applied the color scheme \"{s}\".", .{self.color_scheme});
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 
@@ -732,7 +832,9 @@ fn applyOptions(self: *App, values: OptionsDialog.Values) void {
 /// the defaults kept.
 pub fn loadSettings(self: *App, xdg_config_home: ?[]const u8, home: ?[]const u8) !void {
     self.settings_path = try Settings.path(self.allocator, xdg_config_home, home);
+    try self.setColorScheme(ColorScheme.default_id);
     const path = self.settings_path orelse return;
+    if (std.fs.path.dirname(path)) |dir| self.themes_dir = try std.fs.path.join(self.allocator, &.{ dir, "themes" });
     const parsed = Settings.load(self.allocator, self.io, path) catch |err| {
         self.output.print(.err, "Reading the settings from {s} failed: {s}; using the defaults.", .{ path, @errorName(err) });
         return;
@@ -743,6 +845,7 @@ pub fn loadSettings(self: *App, xdg_config_home: ?[]const u8, home: ?[]const u8)
     self.general_options = stored.general;
     self.output_options = stored.output;
     self.language_server_options = stored.language_servers;
+    try self.setColorScheme(stored.color_scheme);
     self.find.match_word = stored.find.match_word;
     self.find.match_case = stored.find.match_case;
     self.find.regex = stored.find.regex;
@@ -783,6 +886,7 @@ pub fn saveSettings(self: *App) !void {
         .general = self.general_options,
         .output = self.output_options,
         .language_servers = self.language_server_options,
+        .color_scheme = self.color_scheme,
         .find = .{
             .match_word = self.find.match_word,
             .match_case = self.find.match_case,

@@ -126,6 +126,8 @@ spans: std.ArrayList(syntax.Span) = .empty,
 version: i64 = 0,
 /// Counts saves, so the owner can tell the language server.
 saves: u64 = 0,
+/// `saves` when the owner last checked whether a color scheme was saved.
+scheme_saves_seen: u64 = 0,
 /// The language server's view of this file; kept by App.
 lsp: LspDocument = .{},
 /// Highlighting from the language server, sorted by position; moved along
@@ -2690,6 +2692,10 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
     const cursor_width = text_layout.widthAt(cursor_line, self.col, self.width_method);
     if (self.follow_cursor) self.scrollToShowCursor(cursor_column, cursor_width, win.height, text_width);
 
+    // The scheme's text and line number backgrounds cover the whole view.
+    win.fill(.{ .style = theme.text });
+    if (gutter_width > 0) win.child(.{ .width = gutter_width }).fill(.{ .style = theme.gutter });
+
     const selected = self.selection();
     var token_spans: std.ArrayList(syntax.Span) = .empty;
     var screen_row: u16 = 0;
@@ -2699,16 +2705,18 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
 
         if (self.options.line_numbers) {
             const number = try std.fmt.allocPrint(arena, "{d}", .{row + 1});
-            _ = win.printSegment(.{ .text = number, .style = theme.line_number }, .{
+            _ = win.printSegment(.{ .text = number, .style = theme.gutter }, .{
                 .row_offset = screen_row,
                 .col_offset = gutter_width - 1 - @as(u16, @intCast(number.len)),
                 .wrap = .none,
             });
         }
         if (self.diagnosticAt(row)) |diagnostic| {
+            var mark_style = if (diagnostic.is_error) theme.message_error else theme.message_warning;
+            mark_style.bg = theme.gutter.bg;
             win.writeCell(gutter_width - 1, screen_row, .{
                 .char = .{ .grapheme = "●", .width = 1 },
-                .style = if (diagnostic.is_error) theme.message_error else theme.message_warning,
+                .style = mark_style,
             });
         }
 
@@ -2776,6 +2784,7 @@ const LineSelection = struct { start: usize, end: usize, line_ending: bool };
 
 fn selectedStyle(style: vaxis.Style, theme: Theme) vaxis.Style {
     var result = style;
+    if (theme.selection.fg != .default) result.fg = theme.selection.fg;
     if (theme.selection.bg != .default) result.bg = theme.selection.bg;
     if (theme.selection.reverse) result.reverse = true;
     return result;
@@ -2817,7 +2826,7 @@ fn drawLine(
         var style: vaxis.Style = if (span_index < spans.len and spans[span_index].start <= unit.start)
             theme.syntax.get(spans[span_index].category)
         else
-            .{};
+            theme.text;
         var special = theme.special_char;
         while (mark_index < marks.len and marks[mark_index].end <= unit.start) mark_index += 1;
         if (mark_index < marks.len and marks[mark_index].start <= unit.start) {

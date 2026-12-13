@@ -1,0 +1,100 @@
+{
+  "name": "evilworks",
+  "comment": "Style by evilworks, 2012-2013. pollux@lavabit.com\nThis file is Public Domain.",
+  "styles": {
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "BaseN": {
+      "foreground": "#FFAA00"
+    },
+    "BuiltinFunc": {
+      "foreground": "#80FFFF"
+    },
+    "Char": {
+      "foreground": "#EAFF00"
+    },
+    "Comment": {
+      "foreground": "#00FF00"
+    },
+    "CurrentLine": {
+      "background": "#333333"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "DataType": {
+      "foreground": "#FF00FF",
+      "bold": true
+    },
+    "Decimal": {
+      "foreground": "#FFAA00"
+    },
+    "Error": {
+      "foreground": "#FF0000",
+      "bold": true
+    },
+    "Extra": {
+      "foreground": "#FFFFFF",
+      "background": "#222222"
+    },
+    "Float": {
+      "foreground": "#FFAA00"
+    },
+    "FuncDecl": {
+      "foreground": "#FFFFFF"
+    },
+    "Function": {
+      "foreground": "#80FFFF"
+    },
+    "InactiveSelection": {
+      "foreground": "#808000",
+      "background": "#602020"
+    },
+    "IndentLine": {
+      "foreground": "#64B1FF"
+    },
+    "Keyword": {
+      "foreground": "#64B1FF",
+      "bold": true
+    },
+    "Number": {
+      "foreground": "#64B1FF"
+    },
+    "Placeholder": {
+      "foreground": "#EAFF00"
+    },
+    "Predeclared": {
+      "foreground": "#FF00FF",
+      "bold": true
+    },
+    "RegionMarker": {
+      "foreground": "#FF0000"
+    },
+    "Selection": {
+      "foreground": "#FFFF00",
+      "background": "#800000"
+    },
+    "String": {
+      "foreground": "#EAFF00"
+    },
+    "Symbol": {
+      "foreground": "#FF0000",
+      "bold": true
+    },
+    "Text": {
+      "foreground": "#FFFFFF",
+      "background": "#000000"
+    },
+    "ToDo": {
+      "foreground": "#000000",
+      "background": "#00FF00",
+      "bold": true,
+      "italic": true
+    },
+    "VisualWhitespace": {
+      "foreground": "#FFFFFF",
+      "background": "#0000000"
+    }
+  }
+}

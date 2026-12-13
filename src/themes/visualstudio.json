@@ -1,0 +1,85 @@
+{
+  "name": "Visual Studio",
+  "comment": "Based on Visual Studio\nImprovements are welcome\nPublic Domain, Ardan Studios, 2013",
+  "styles": {
+    "Text": {
+      "foreground": "#000000",
+      "background": "#F2F2F2"
+    },
+    "Extra": {
+      "foreground": "#008B8B"
+    },
+    "Selection": {
+      "background": "#ADD6FF"
+    },
+    "CurrentLine": {
+      "background": "#B4C8C8"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#F57900"
+    },
+    "Keyword": {
+      "foreground": "#0000FF",
+      "bold": false
+    },
+    "DataType": {
+      "foreground": "#2AA2D4"
+    },
+    "Decimal": {
+      "foreground": "#000000"
+    },
+    "BaseN": {
+      "foreground": "#000000"
+    },
+    "Float": {
+      "foreground": "#000000"
+    },
+    "Char": {
+      "foreground": "#A5120B"
+    },
+    "String": {
+      "foreground": "#A5120B"
+    },
+    "Comment": {
+      "foreground": "#008000"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#F57900"
+    },
+    "RegionMarker": {
+      "foreground": "#000000"
+    },
+    "Symbol": {
+      "foreground": "#000000"
+    },
+    "BuiltinFunc": {
+      "foreground": "#3085C6"
+    },
+    "Predeclared": {
+      "foreground": "#3085C6"
+    },
+    "FuncDecl": {
+      "foreground": "#000000"
+    },
+    "Placeholder": {
+      "foreground": "#A5120B"
+    },
+    "ToDo": {
+      "foreground": "#006000",
+      "background": "#E0E0E0",
+      "bold": true
+    }
+  }
+}

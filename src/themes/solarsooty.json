@@ -1,0 +1,85 @@
+{
+  "name": "Solar Sooty",
+  "comment": "Based on Solar Sooty\nImprovements are welcome\nPublic Domain, Unknown, 2014",
+  "styles": {
+    "Text": {
+      "foreground": "#F8F8F2",
+      "background": "#111"
+    },
+    "Extra": {
+      "foreground": "#008B8B"
+    },
+    "Selection": {
+      "background": "#2D5D2D"
+    },
+    "CurrentLine": {
+      "background": "#2D2D2D"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#F57900"
+    },
+    "Keyword": {
+      "foreground": "#EC7600",
+      "bold": false
+    },
+    "DataType": {
+      "foreground": "#2AA2D4"
+    },
+    "Decimal": {
+      "foreground": "#AE81FF"
+    },
+    "BaseN": {
+      "foreground": "#FFFFFF"
+    },
+    "Float": {
+      "foreground": "#FFFFFF"
+    },
+    "Char": {
+      "foreground": "#A5120B"
+    },
+    "String": {
+      "foreground": "#F3E87E"
+    },
+    "Comment": {
+      "foreground": "#999999"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#A6E22E"
+    },
+    "RegionMarker": {
+      "foreground": "#AE81FF"
+    },
+    "Symbol": {
+      "foreground": "#FFFFFF"
+    },
+    "BuiltinFunc": {
+      "foreground": "#AE81FF"
+    },
+    "Predeclared": {
+      "foreground": "#3085C6"
+    },
+    "FuncDecl": {
+      "foreground": "#A6E22E"
+    },
+    "Placeholder": {
+      "foreground": "#A5120B"
+    },
+    "ToDo": {
+      "foreground": "#006000",
+      "background": "#E0E0E0",
+      "bold": true
+    }
+  }
+}

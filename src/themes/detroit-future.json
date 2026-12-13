@@ -1,0 +1,85 @@
+{
+  "name": "Detroit Future",
+  "comment": "Detroit Future\ngithub.com/donuts-are-good\n(MIT License)",
+  "styles": {
+    "Text": {
+      "foreground": "#5D31ED",
+      "background": "#000000"
+    },
+    "Extra": {
+      "foreground": "#2A0F52",
+      "background": "#000000"
+    },
+    "Selection": {
+      "foreground": "#FFEE52",
+      "background": "#2A0F52"
+    },
+    "CurrentLine": {
+      "background": "#2A0F52"
+    },
+    "MatchBrackets": {
+      "background": "#2A0F52"
+    },
+    "IndentLine": {
+      "foreground": "#2A0F52"
+    },
+    "VisualWhitespace": {
+      "foreground": "#2A0F52"
+    },
+    "Keyword": {
+      "foreground": "#14CBD9"
+    },
+    "DataType": {
+      "foreground": "#70FFAA"
+    },
+    "Decimal": {
+      "foreground": "#00FFFF"
+    },
+    "BaseN": {
+      "foreground": "#FF55FF"
+    },
+    "Float": {
+      "foreground": "#FF55FF"
+    },
+    "Char": {
+      "foreground": "#55FF55"
+    },
+    "String": {
+      "foreground": "#23F4AE"
+    },
+    "Comment": {
+      "foreground": "#421882"
+    },
+    "Alert": {
+      "foreground": "#FF0040"
+    },
+    "Error": {
+      "foreground": "#FFFF55"
+    },
+    "Function": {
+      "foreground": "#8871F7"
+    },
+    "RegionMarker": {
+      "foreground": "#BB33EE"
+    },
+    "Symbol": {
+      "foreground": "#DCCBF6"
+    },
+    "BuiltinFunc": {
+      "foreground": "#AA00AA"
+    },
+    "Predeclared": {
+      "foreground": "#FF0040"
+    },
+    "FuncDecl": {
+      "foreground": "#8871F7"
+    },
+    "Placeholder": {
+      "foreground": "#421882"
+    },
+    "ToDo": {
+      "foreground": "#FF5500",
+      "bold": true
+    }
+  }
+}

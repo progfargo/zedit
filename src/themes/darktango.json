@@ -1,0 +1,84 @@
+{
+  "name": "Tango (dark)",
+  "comment": "Based on the kib_darktango theme for emacs/vim\nImprovements are welcome\nPublic Domain, Dumitru UNGUREANU, 2012",
+  "styles": {
+    "Text": {
+      "foreground": "#BBBBBB",
+      "background": "#2E3436"
+    },
+    "Extra": {
+      "foreground": "#008B8B",
+      "background": "#2E3436"
+    },
+    "Selection": {
+      "background": "#995511"
+    },
+    "CurrentLine": {
+      "background": "#212628"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#FF00DC"
+    },
+    "Keyword": {
+      "foreground": "#F57900"
+    },
+    "DataType": {
+      "foreground": "#FF00DC"
+    },
+    "Decimal": {
+      "foreground": "#E9B96E"
+    },
+    "BaseN": {
+      "foreground": "#E9B96E"
+    },
+    "Float": {
+      "foreground": "#E9B96E"
+    },
+    "Char": {
+      "foreground": "#72CF72"
+    },
+    "String": {
+      "foreground": "#729FCF"
+    },
+    "Comment": {
+      "foreground": "#EDD400"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#F57900"
+    },
+    "RegionMarker": {
+      "foreground": "#BBBBBB"
+    },
+    "Symbol": {
+      "foreground": "#BBBBBB"
+    },
+    "BuiltinFunc": {
+      "foreground": "#F57900"
+    },
+    "Predeclared": {
+      "foreground": "#F57900"
+    },
+    "FuncDecl": {
+      "foreground": "#BBBBBB"
+    },
+    "Placeholder": {
+      "foreground": "#CF9FCF"
+    },
+    "ToDo": {
+      "foreground": "#AAFF00",
+      "bold": true
+    }
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "name": "Railscast",
+  "comment": "Based on the railscast theme for emacs/vim\nImprovements are welcome\nPublic Domain, Alexander Rødseth, 2012",
+  "styles": {
+    "Text": {
+      "foreground": "#BBBBBB",
+      "background": "#232323"
+    },
+    "Extra": {
+      "foreground": "#008B8B",
+      "background": "#232323"
+    },
+    "Selection": {
+      "background": "#555577"
+    },
+    "CurrentLine": {
+      "background": "#000000"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#C0C0C0"
+    },
+    "Keyword": {
+      "foreground": "#CC7833"
+    },
+    "DataType": {
+      "foreground": "#white"
+    },
+    "Decimal": {
+      "foreground": "#6D9CBE"
+    },
+    "BaseN": {
+      "foreground": "#6D9CBE"
+    },
+    "Float": {
+      "foreground": "#6D9CBE"
+    },
+    "Char": {
+      "foreground": "#55C2BB"
+    },
+    "String": {
+      "foreground": "#A5C261"
+    },
+    "Comment": {
+      "foreground": "#BC9458"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#FFC66D"
+    },
+    "RegionMarker": {
+      "foreground": "#BBBBBB"
+    },
+    "Symbol": {
+      "foreground": "#BBBBBB"
+    },
+    "BuiltinFunc": {
+      "foreground": "#FFC66D"
+    },
+    "Predeclared": {
+      "foreground": "#FFC66D"
+    },
+    "FuncDecl": {
+      "foreground": "#BBBBBB"
+    },
+    "Placeholder": {
+      "foreground": "#C261C2"
+    },
+    "ToDo": {
+      "foreground": "#FF5523",
+      "bold": true
+    }
+  }
+}

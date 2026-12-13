@@ -1,0 +1,85 @@
+{
+  "name": "Default",
+  "comment": "clearday color scheme",
+  "styles": {
+    "Text": {
+      "foreground": "#333333",
+      "background": "#FFFFDD"
+    },
+    "Extra": {
+      "foreground": "#008B8B"
+    },
+    "Selection": {
+      "foreground": "#333333",
+      "background": "#B5D5FF"
+    },
+    "CurrentLine": {
+      "background": "#CDDBDB"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#C0C0C0"
+    },
+    "Keyword": {
+      "foreground": "#049695"
+    },
+    "DataType": {
+      "foreground": "#4982C4"
+    },
+    "Decimal": {
+      "foreground": "#800080"
+    },
+    "BaseN": {
+      "foreground": "#800080"
+    },
+    "Float": {
+      "foreground": "#800080"
+    },
+    "Char": {
+      "foreground": "#800000"
+    },
+    "String": {
+      "foreground": "#F57D00"
+    },
+    "Comment": {
+      "foreground": "#008000"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#3364A4"
+    },
+    "RegionMarker": {
+      "foreground": "#333333"
+    },
+    "Symbol": {
+      "foreground": "#3364A4"
+    },
+    "BuiltinFunc": {
+      "foreground": "#3364A4"
+    },
+    "Predeclared": {
+      "foreground": "#3364A4"
+    },
+    "FuncDecl": {
+      "foreground": "#3364A4"
+    },
+    "Placeholder": {
+      "foreground": "#008080"
+    },
+    "ToDo": {
+      "foreground": "#006000",
+      "background": "#E0E0E0",
+      "bold": true
+    }
+  }
+}

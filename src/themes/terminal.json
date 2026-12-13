@@ -1,0 +1,62 @@
+{
+  "name": "Terminal",
+  "comment": "zedit's colors for any terminal: the hues of LiteIDE's default scheme as mid-tones, on the terminal's own background.",
+  "styles": {
+    "Text": {},
+    "Extra": {
+      "foreground": "#7F848E"
+    },
+    "Selection": {
+      "background": "#264F78"
+    },
+    "Keyword": {
+      "foreground": "#5F8FD8",
+      "bold": true
+    },
+    "DataType": {
+      "foreground": "#5F8FD8"
+    },
+    "Decimal": {
+      "foreground": "#B072C8"
+    },
+    "BaseN": {
+      "foreground": "#B072C8"
+    },
+    "Float": {
+      "foreground": "#B072C8"
+    },
+    "Char": {
+      "foreground": "#C8705A"
+    },
+    "String": {
+      "foreground": "#5FA857"
+    },
+    "Comment": {
+      "foreground": "#5F9A5F"
+    },
+    "Alert": {
+      "foreground": "#D9534F"
+    },
+    "Error": {
+      "foreground": "#D9534F"
+    },
+    "Function": {},
+    "RegionMarker": {},
+    "Symbol": {},
+    "BuiltinFunc": {
+      "foreground": "#5F8FD8"
+    },
+    "Predeclared": {
+      "foreground": "#5F8FD8"
+    },
+    "FuncDecl": {},
+    "Placeholder": {
+      "foreground": "#3AA8A8"
+    },
+    "ToDo": {
+      "foreground": "#1C1F24",
+      "background": "#5F9A5F",
+      "bold": true
+    }
+  }
+}

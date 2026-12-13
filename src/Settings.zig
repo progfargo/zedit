@@ -86,6 +86,8 @@ pub const Stored = struct {
     general: General = .{},
     output: Output = .{},
     language_servers: LanguageServers = .{},
+    /// The color scheme's id (Options > Color Style).
+    color_scheme: []const u8 = "terminal",
     find: Find = .{},
     file_search: FileSearch = .{},
     build: []const BuildArgs = &.{},

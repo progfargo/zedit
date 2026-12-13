@@ -1,0 +1,94 @@
+{
+  "name": "carbon",
+  "comment": "Used by ArdanStudios\nImprovements are welcome\nPublic Domain, Ardan Studios, 2014",
+  "styles": {
+    "Text": {
+      "foreground": "#EFEFEF",
+      "background": "#282828"
+    },
+    "Extra": {
+      "foreground": "#FFFFFF",
+      "background": "#303030"
+    },
+    "Selection": {
+      "background": "#143A87"
+    },
+    "CurrentLine": {
+      "background": "#555555"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#555555"
+    },
+    "VisualWhitespace": {
+      "foreground": "#555555"
+    },
+    "Keyword": {
+      "foreground": "#FC9D4A",
+      "bold": false
+    },
+    "DataType": {
+      "foreground": "#FC9D4A",
+      "bold": false
+    },
+    "Decimal": {
+      "foreground": "#FFC874",
+      "bold": false
+    },
+    "BaseN": {
+      "foreground": "#FFC874",
+      "bold": false
+    },
+    "Float": {
+      "foreground": "#FFC874",
+      "bold": false
+    },
+    "Char": {
+      "foreground": "#D6D5B3"
+    },
+    "String": {
+      "foreground": "#D6D5B3"
+    },
+    "Comment": {
+      "foreground": "#A1A1A1",
+      "italic": true
+    },
+    "Alert": {
+      "foreground": "yellow"
+    },
+    "Error": {
+      "foreground": "red"
+    },
+    "Function": {
+      "foreground": "#FFFFFF"
+    },
+    "RegionMarker": {
+      "foreground": "#FFFFFF"
+    },
+    "Symbol": {
+      "foreground": "#A394CB",
+      "bold": true
+    },
+    "BuiltinFunc": {
+      "foreground": "#FBEBCE",
+      "bold": false
+    },
+    "Predeclared": {
+      "foreground": "#099",
+      "bold": false
+    },
+    "FuncDecl": {
+      "foreground": "#FBEBCE"
+    },
+    "Placeholder": {
+      "foreground": "#FFC874"
+    },
+    "ToDo": {
+      "foreground": "#FFFFFF",
+      "background": "#666666",
+      "bold": true
+    }
+  }
+}

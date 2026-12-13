@@ -1,0 +1,84 @@
+{
+  "name": "Sublime Text 2",
+  "comment": "Based on the Sublime Text2 theme for liteide\nImprovements are welcome\nPublic Domain, Henson Lu, 2012",
+  "styles": {
+    "Text": {
+      "foreground": "#FFFFFF",
+      "background": "#272822"
+    },
+    "Extra": {
+      "foreground": "#90908A",
+      "background": "#272822"
+    },
+    "Selection": {
+      "background": "#775511"
+    },
+    "CurrentLine": {
+      "background": "#333333"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#C0C0C0"
+    },
+    "Keyword": {
+      "foreground": "#F92672"
+    },
+    "DataType": {
+      "foreground": "#64B72D"
+    },
+    "Decimal": {
+      "foreground": "#E6DB74"
+    },
+    "BaseN": {
+      "foreground": "#E6DB74"
+    },
+    "Float": {
+      "foreground": "#E6DB74"
+    },
+    "Char": {
+      "foreground": "#E2A32E"
+    },
+    "String": {
+      "foreground": "#A3E22E"
+    },
+    "Comment": {
+      "foreground": "#729FCF"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#4CB8E3"
+    },
+    "RegionMarker": {
+      "foreground": "#FFFFFF"
+    },
+    "Symbol": {
+      "foreground": "#FFFFFF"
+    },
+    "BuiltinFunc": {
+      "foreground": "#4CB8E3"
+    },
+    "Predeclared": {
+      "foreground": "#4CB8E3"
+    },
+    "FuncDecl": {
+      "foreground": "#4CB8E3"
+    },
+    "Placeholder": {
+      "foreground": "#E274E2"
+    },
+    "ToDo": {
+      "foreground": "#7272FF",
+      "bold": true
+    }
+  }
+}

@@ -271,8 +271,8 @@ fn categoryOf(name: []const u8) ?syntax.Category {
         .{ "typeParameter", .data_type },    .{ "keyword", .keyword },     .{ "modifier", .keyword },
         .{ "keywordLiteral", .predeclared }, .{ "macro", .predeclared },   .{ "builtin", .builtin_func },
         .{ "comment", .comment },            .{ "string", .string },       .{ "regexp", .string },
-        .{ "number", .decimal },             .{ "operator", .symbol },     .{ "function", .normal },
-        .{ "method", .normal },
+        .{ "number", .decimal },             .{ "operator", .symbol },     .{ "function", .function },
+        .{ "method", .function },
     };
     for (table) |entry| {
         if (std.mem.eql(u8, entry[0], name)) return entry[1];

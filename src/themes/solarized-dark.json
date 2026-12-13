@@ -1,0 +1,84 @@
+{
+  "name": "Solarized-Dark",
+  "comment": "Based on the Solarized color scheme by Ethan Schoonover:\nhttp://ethanschoonover.com/solarized",
+  "styles": {
+    "Text": {
+      "foreground": "#839496",
+      "background": "#002B36"
+    },
+    "Extra": {
+      "foreground": "#839496",
+      "background": "#073642"
+    },
+    "Selection": {
+      "background": "#77DDFF"
+    },
+    "CurrentLine": {
+      "background": "#002B36"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#C0C0C0"
+    },
+    "Keyword": {
+      "foreground": "#CB4B16"
+    },
+    "DataType": {
+      "foreground": "#B58900"
+    },
+    "Decimal": {
+      "foreground": "#268BD2"
+    },
+    "BaseN": {
+      "foreground": "#268BD2"
+    },
+    "Float": {
+      "foreground": "#268BD2"
+    },
+    "Char": {
+      "foreground": "#A17B2A"
+    },
+    "String": {
+      "foreground": "#2AA198"
+    },
+    "Comment": {
+      "foreground": "#586E75"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#DC322F"
+    },
+    "Function": {
+      "foreground": "#859900"
+    },
+    "RegionMarker": {
+      "foreground": "#839496"
+    },
+    "Symbol": {
+      "foreground": "#839496"
+    },
+    "BuiltinFunc": {
+      "foreground": "#859900"
+    },
+    "Predeclared": {
+      "foreground": "#859900"
+    },
+    "FuncDecl": {
+      "foreground": "#839496"
+    },
+    "Placeholder": {
+      "foreground": "#A165A1"
+    },
+    "ToDo": {
+      "foreground": "#536161",
+      "bold": true
+    }
+  }
+}

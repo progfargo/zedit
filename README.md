@@ -197,13 +197,15 @@ Keyboard.
   no folder open, the build items for an untitled file and Stop Action
   while nothing runs. Hide SideBar and the shown output window are checked.
   Running an editing item works as its key does in the editor.
-- **Options:** View > Options has four pages. General: reload or close
+- **Options:** View > Options has these pages. General: reload or close
   files without unsaved changes when another program changes or deletes
   them, without asking. Editor: which of `{}`, `()`, `[]`, `''` and `""`
   are paired automatically, automatic indentation (off, Enter inserts a
   plain line break), fuzzy and case sensitive code completion, the
-  completion prefix length, and line numbers. Build: whether the output is
-  cleared before each command. Keyboard: every command with its keys,
+  completion prefix length, and line numbers. Color Style: the color
+  scheme (see Color schemes). Build: whether the output is
+  cleared before each command. Language Servers: whether diagnostics are
+  shown. Keyboard: every command with its keys,
   written as `Ctrl+Shift+B` and separated by `;` (up to four); changed keys
   are bold, a key another command has is reported, Reset restores the
   selected command's keys and Reset All all of them. OK and Apply take
@@ -355,6 +357,25 @@ Keyboard.
   code disabled by the preprocessor.
 - **Colors:** truecolor, 16-color or none (`NO_COLOR`), chosen from what the
   terminal reports.
+- **Color schemes:** with 24-bit color, the editor's colors come from a
+  color scheme, picked in View > Options > Color Style: zedit's
+  `terminal` (the default: the default scheme's hues as mid-tones, on the
+  terminal's own background) or one of the 23 schemes that come with the
+  original IDE, as JSON with the same style names (`Text`, `Extra` for the
+  line numbers, `Selection`, `Keyword`, `DataType`, `Function`,
+  `FuncDecl`, `BuiltinFunc`, `Predeclared`, `Decimal`, `String`,
+  `Comment`, `Symbol` and the rest), each with `foreground`,
+  `background`, `bold` and `italic`. Colors are written `#RRGGBB` (also
+  `#RGB`, `#AARRGGBB` or an SVG color name). A style without colors takes
+  the text's; a missing style gets the default colors. Selected text is
+  drawn in the selection's colors (white text without a `foreground`).
+  Edit, on the same page, opens the picked scheme's file in the editor:
+  a built-in scheme is first copied to `$XDG_CONFIG_HOME/zedit/themes/`
+  (else `~/.config/zedit/themes/`), and that copy is used from then on.
+  Saving the file applies it at once; a file that cannot be read is
+  reported in the output and the colors stay as they were. Other JSON
+  files in that folder are listed as schemes too. Without 24-bit color the
+  terminal's palette is used and the page says so.
 - **Terminal keys:** keys with Ctrl+Shift+letter, Ctrl+Tab and Ctrl+H need a
   terminal with the kitty keyboard protocol; other terminals send them as
   Ctrl+letter, Tab and Backspace.
@@ -382,7 +403,7 @@ Keyboard.
   in a popup with a list of the folder's entries instead of a file dialog;
   Open File opens one file at a time. With no file open, New File starts in the first open folder
   instead of the home folder. There are no file templates.
-- **Options:** only the options above are there; fonts, themes, tab widths
+- **Options:** only the options above are there; fonts, tab widths
   per file type, sessions and the other plugins' pages are not. The
   Keyboard page has no import, export or "hide standard commands", and the
   keys of panel-local actions (such as the find panel's Alt keys) cannot be
@@ -423,6 +444,15 @@ Keyboard.
   server's item.
 - **Syntax highlighting:** colors come from language servers instead of
   Kate syntax definitions, so a language has no colors without its server.
+  Function and method names where they are used get the `Function` style.
+- **Color schemes:** the schemes are JSON instead of XML, edited copies
+  live in the user's configuration folder instead of the program's, and a
+  saved scheme applies at once. `terminal` is the default instead of
+  `default`. Edit also applies the other changes made in the dialog and
+  closes it. `CurrentLine`, `MatchBrackets`, `IndentLine`,
+  `VisualWhitespace`, `RegionMarker` and `Error` are kept but not used,
+  as zedit draws none of those; a missing `Extra` background is the
+  text's instead of the window's.
 - **Watching files:** paths are checked every half second rather than
   reported by the system.
 
@@ -442,3 +472,4 @@ Keyboard.
 - [x] Save As / new file
 - [x] Menu bar; opening several folders
 - [x] Settings and keys in View > Options (no configuration files to edit)
+- [x] Color schemes, editable in the editor

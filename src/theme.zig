@@ -9,6 +9,11 @@ const Color = vaxis.Color;
 
 pub const Theme = struct {
     name: []const u8,
+    /// The editor's text and background (a color scheme's Text); the
+    /// terminal's own colors by default.
+    text: Style = .{},
+    /// The editor's line numbers (a color scheme's Extra).
+    gutter: Style,
     border: Style,
     border_focused: Style,
     line_number: Style,
@@ -60,6 +65,7 @@ fn rgb(hex: u24) Color {
 /// a background is set, the foreground is set too.
 pub const truecolor: Theme = .{
     .name = "truecolor",
+    .gutter = .{ .fg = rgb(0x7f848e) },
     .border = .{ .fg = rgb(0x5c6370) },
     .border_focused = .{ .fg = rgb(0x4fa3e0), .bold = true },
     .line_number = .{ .fg = rgb(0x7f848e) },
@@ -88,6 +94,7 @@ pub const truecolor: Theme = .{
         .normal = .{},
         .keyword = .{ .fg = rgb(0x5f8fd8), .bold = true },
         .data_type = .{ .fg = rgb(0x5f8fd8) },
+        .function = .{},
         .predeclared = .{ .fg = rgb(0x5f8fd8) },
         .builtin_func = .{ .fg = rgb(0x5f8fd8) },
         .func_decl = .{},
@@ -116,6 +123,7 @@ const bright_black = 8;
 
 pub const basic16: Theme = .{
     .name = "16 colors",
+    .gutter = .{ .fg = .{ .index = bright_black } },
     .border = .{ .fg = .{ .index = bright_black } },
     .border_focused = .{ .fg = .{ .index = cyan }, .bold = true },
     .line_number = .{ .fg = .{ .index = bright_black } },
@@ -140,6 +148,7 @@ pub const basic16: Theme = .{
         .normal = .{},
         .keyword = .{ .fg = .{ .index = blue }, .bold = true },
         .data_type = .{ .fg = .{ .index = blue } },
+        .function = .{},
         .predeclared = .{ .fg = .{ .index = blue } },
         .builtin_func = .{ .fg = .{ .index = blue } },
         .func_decl = .{},
@@ -158,6 +167,7 @@ pub const basic16: Theme = .{
 
 pub const monochrome: Theme = .{
     .name = "no color",
+    .gutter = .{ .dim = true },
     .border = .{ .dim = true },
     .border_focused = .{ .bold = true },
     .line_number = .{ .dim = true },
@@ -182,6 +192,7 @@ pub const monochrome: Theme = .{
         .normal = .{},
         .keyword = .{ .bold = true },
         .data_type = .{},
+        .function = .{},
         .predeclared = .{},
         .builtin_func = .{},
         .func_decl = .{},

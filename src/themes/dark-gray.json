@@ -1,0 +1,87 @@
+{
+  "name": "dark",
+  "comment": "Dark gray color scheme by qAison\nPublic Domain, 2020",
+  "styles": {
+    "Text": {
+      "foreground": "#DEDCEE",
+      "background": "#272822"
+    },
+    "Extra": {
+      "foreground": "#3B9A9C",
+      "background": "#272822"
+    },
+    "Selection": {
+      "background": "#214283"
+    },
+    "CurrentLine": {
+      "background": "#3F3F3F"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#F92672"
+    },
+    "Keyword": {
+      "foreground": "#F8D267"
+    },
+    "DataType": {
+      "foreground": "#FD971F",
+      "bold": true
+    },
+    "Decimal": {
+      "foreground": "#D5A4CF"
+    },
+    "BaseN": {
+      "foreground": "#0000FF"
+    },
+    "Float": {
+      "foreground": "#FF55FF"
+    },
+    "Char": {
+      "foreground": "#CE7DDB"
+    },
+    "String": {
+      "foreground": "#7EBC59"
+    },
+    "Comment": {
+      "foreground": "#75715E"
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#41B6E6"
+    },
+    "RegionMarker": {
+      "foreground": "#F92672"
+    },
+    "Symbol": {
+      "foreground": "#F92672"
+    },
+    "BuiltinFunc": {
+      "foreground": "#AE81FF",
+      "bold": true
+    },
+    "Predeclared": {
+      "foreground": "#FF5F0E",
+      "bold": true
+    },
+    "FuncDecl": {
+      "foreground": "#60C5BA"
+    },
+    "Placeholder": {
+      "foreground": "#CC2E05"
+    },
+    "ToDo": {
+      "foreground": "#C7C7FF",
+      "bold": true
+    }
+  }
+}

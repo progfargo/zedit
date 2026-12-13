@@ -1,0 +1,92 @@
+{
+  "name": "Gist Github",
+  "comment": "Based on Gist Github\nImprovements are welcome\nPublic Domain, Ardan Studios, 2014\nf8f8ff",
+  "styles": {
+    "Text": {
+      "foreground": "#000000",
+      "background": "#FFFFFF"
+    },
+    "Extra": {
+      "foreground": "#008B8B"
+    },
+    "Selection": {
+      "background": "#ADD6FF"
+    },
+    "CurrentLine": {
+      "background": "#B4C8C8"
+    },
+    "MatchBrackets": {
+      "background": "#808080"
+    },
+    "IndentLine": {
+      "foreground": "#008B8B"
+    },
+    "VisualWhitespace": {
+      "foreground": "#F57900"
+    },
+    "Keyword": {
+      "foreground": "#A71D5D",
+      "bold": true
+    },
+    "DataType": {
+      "foreground": "#A71D5D",
+      "bold": true
+    },
+    "Decimal": {
+      "foreground": "#0086B3",
+      "bold": true
+    },
+    "BaseN": {
+      "foreground": "#099",
+      "bold": true
+    },
+    "Float": {
+      "foreground": "#099",
+      "bold": true
+    },
+    "Char": {
+      "foreground": "#d14"
+    },
+    "String": {
+      "foreground": "#DF5000"
+    },
+    "Comment": {
+      "foreground": "#7A7A6C",
+      "italic": true
+    },
+    "Alert": {
+      "foreground": "#FF0000"
+    },
+    "Error": {
+      "foreground": "#FF0000"
+    },
+    "Function": {
+      "foreground": "#000000"
+    },
+    "RegionMarker": {
+      "foreground": "#000000"
+    },
+    "Symbol": {
+      "foreground": "#000000"
+    },
+    "BuiltinFunc": {
+      "foreground": "#644A9B",
+      "bold": true
+    },
+    "Predeclared": {
+      "foreground": "#0086B3",
+      "bold": true
+    },
+    "FuncDecl": {
+      "foreground": "#795DA3"
+    },
+    "Placeholder": {
+      "foreground": "#d14"
+    },
+    "ToDo": {
+      "foreground": "#006000",
+      "background": "#E0E0E0",
+      "bold": true
+    }
+  }
+}

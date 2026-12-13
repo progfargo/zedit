@@ -1,0 +1,84 @@
+{
+  "name": "One Dark",
+  "comment": "One Dark - https://github.com/atom/one-dark-ui\nAuthor: Lofanmi - https://github.com/Lofanmi\nMIT License",
+  "styles": {
+    "Text": {
+      "foreground": "#B9B9B9",
+      "background": "#282C34"
+    },
+    "Extra": {
+      "foreground": "#495162",
+      "background": "#282C34"
+    },
+    "Selection": {
+      "background": "#404859"
+    },
+    "CurrentLine": {
+      "background": "#495162"
+    },
+    "MatchBrackets": {
+      "background": "#495162"
+    },
+    "IndentLine": {
+      "foreground": "#495162"
+    },
+    "VisualWhitespace": {
+      "foreground": "#495162"
+    },
+    "Keyword": {
+      "foreground": "#C678DD"
+    },
+    "DataType": {
+      "foreground": "#E5C07B"
+    },
+    "Decimal": {
+      "foreground": "#CD9765"
+    },
+    "BaseN": {
+      "foreground": "#CD9765"
+    },
+    "Float": {
+      "foreground": "#CD9765"
+    },
+    "Char": {
+      "foreground": "#98C379"
+    },
+    "String": {
+      "foreground": "#98C379"
+    },
+    "Comment": {
+      "foreground": "#555C69"
+    },
+    "Alert": {
+      "foreground": "#E5C07B"
+    },
+    "Error": {
+      "foreground": "#E06C75"
+    },
+    "Function": {
+      "foreground": "#61AFEF"
+    },
+    "RegionMarker": {
+      "foreground": "#B9B9B9"
+    },
+    "Symbol": {
+      "foreground": "#DCCBF6"
+    },
+    "BuiltinFunc": {
+      "foreground": "#61AFEF"
+    },
+    "Predeclared": {
+      "foreground": "#E5C07B"
+    },
+    "FuncDecl": {
+      "foreground": "#61AFEF"
+    },
+    "Placeholder": {
+      "foreground": "#555C69"
+    },
+    "ToDo": {
+      "foreground": "#FE8C00",
+      "bold": true
+    }
+  }
+}
