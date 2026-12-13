@@ -1,38 +1,143 @@
 # zedit
 
-A terminal IDE for Zig: a menu bar, a folder view, an editor and an output
-panel in one terminal window.
+A terminal IDE for Zig: a menu bar, a folder view, a tabbed editor and an
+output panel in one terminal window. Build, run and test with one key,
+jump to compiler errors, and get highlighting, completion and go to
+definition from language servers. C and C++ work too, through clangd and
+`zig build`.
 
 zedit is modeled on [LiteIDE](https://github.com/visualfc/liteide). Its
 keys and behavior are LiteIDE's wherever a terminal allows; the places
 where zedit differs are listed under
 [Differences from LiteIDE](#differences-from-liteide).
 
-## Building
+## Features
 
-Requires **Zig 0.17.1**.
+- **Editor:** tabs, undo and redo, selection and the clipboard (shared with
+  other programs through the terminal), automatic indentation and bracket
+  pairing, line commands (duplicate, move, join, comment), overwrite mode,
+  Unicode and wide characters, LF and CRLF files, safe atomic saving.
+- **Folder view:** several folders at once, watched for changes; new file
+  and folder, rename, copy and paste, delete or move to the trash.
+- **Building:** `zig build`, `zig build run` and `zig build test` in the
+  background, other steps from the project's `build.zig`, build and run
+  arguments and the optimize mode per project, input for the running
+  program, jumps to errors from the output.
+- **Language servers** (ZLS for Zig, clangd for C and C++): highlighting,
+  code completion, diagnostics, go to definition, the file's symbols and
+  signature help.
+- **Finding:** find and replace in the file with regular expressions;
+  search in files in the background; Quick Open for files, lines and
+  symbols; a navigation history to go back and forward.
+- **Backups:** the project folder as a `.tar.gz` under `~/backups`, leaving
+  out what a build makes again.
+- **Look and feel:** a Turbo C style menu bar, 24 color schemes editable in
+  the editor, optional Nerd Font file icons, full mouse support with
+  context menus, and every key configurable in View > Options. There are
+  no configuration files to edit by hand.
+
+## Requirements
+
+- **Zig 0.17.1**, to build zedit (and to build your projects).
+- A terminal with 24-bit color for the color schemes (others get the
+  terminal's palette). A terminal with the kitty keyboard protocol (kitty,
+  foot, WezTerm, Ghostty and others) is needed for Ctrl+Shift+letter,
+  Ctrl+Tab and Ctrl+H; elsewhere other keys stand in for them (see Keys).
+- Optional: [ZLS](https://github.com/zigtools/zls) (`zls`) for Zig, whose
+  version must match Zig's (ZLS 0.17 for Zig 0.17), and
+  [clangd](https://clangd.llvm.org) (`clangd`) for C and C++, looked up on
+  `PATH`. Without its server, a language is shown without colors,
+  completion and the other server features.
+- Optional: a [Nerd Font](https://www.nerdfonts.com) in the terminal, for
+  the file type icons in the folder view (View > Options > General).
+
+## Building and installing
 
 ```sh
-zig build              # builds zig-out/bin/zedit
-zig build run          # starts with no folder open
-zig build run -- paths # folders go to the folder view, files are opened
-zig build test         # runs the unit tests
+zig build                                  # builds zig-out/bin/zedit
+zig build -Doptimize=safe --prefix ~/.local  # installs ~/.local/bin/zedit
+zig build test                             # runs the unit tests
 ```
 
-The only dependency, [libvaxis](https://github.com/rockorager/libvaxis), is
-downloaded by `zig build`.
+The dependencies, [libvaxis](https://github.com/rockorager/libvaxis) and
+[uucode](https://github.com/jacobsandlund/uucode), are downloaded by
+`zig build`.
 
-### Language servers
+## Getting started
 
-Highlighting, code completion, diagnostics, go to definition, the symbol
-list and signature help come from language servers, looked up on `PATH`:
+```sh
+zedit                 # starts with no folder open
+zedit ~/src/myproj    # opens the folder in the folder view
+zedit src/main.zig    # opens the file
+```
 
-- [ZLS](https://github.com/zigtools/zls) (`zls`) for Zig; its version must
-  match Zig's (ZLS 0.17 for Zig 0.17).
-- [clangd](https://clangd.llvm.org) (`clangd`) for C and C++.
+1. F10 (or a click) selects the menu bar; Alt with a menu's letter opens
+   it. File > Open Folder (or Ctrl+O for a single file) brings in your
+   project.
+2. Open a file from the folder view with Enter or a double click. Ctrl+P
+   finds a file by name, Ctrl+Shift+O a symbol of the open file.
+3. Ctrl+B builds, Ctrl+R builds and runs, Ctrl+T tests. The output panel
+   shows the result; F4 jumps to the next error. F8 stops a command.
+4. Build > Build Configuration runs any other step of `build.zig` and sets
+   the build and run arguments; Build > Optimize picks the release mode.
+5. View > Options sets the editor, the colors and the keys.
+6. Backup > Take Backup saves a copy of the project.
 
-Install the ones for the languages you work in; without its server, a
-language is shown without colors and these features.
+## C and C++ projects
+
+zedit builds every project with `zig build`, so a C or C++ project needs a
+`build.zig` next to its sources (Zig compiles C and C++ itself). Without
+one, `zig build` stops with "no build.zig file found". A small one for a
+program made of C files:
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{}); // Build > Optimize
+
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addCSourceFiles(.{
+        .files = &.{ "src/main.c", "src/greet.c" },
+        .flags = &.{ "-Wall", "-Wextra", "-std=c11" },
+    });
+    // mod.addIncludePath(b.path("include"));
+    // mod.linkSystemLibrary("m", .{});
+
+    const exe = b.addExecutable(.{ .name = "hello", .root_module = mod });
+    b.installArtifact(exe); // zig build: zig-out/bin/hello
+
+    const run = b.addRunArtifact(exe);
+    b.step("run", "Run the program").dependOn(&run.step); // Ctrl+R
+}
+```
+
+For a C++ file add `.link_libcpp = true` to the module. Compiler errors
+from C files are opened from the output like Zig's. clangd reads the
+flags from `compile_commands.json` or `compile_flags.txt` when the
+project has one.
+
+## Menus
+
+| Menu | Items (default keys) |
+|---|---|
+| File (Alt+F) | New... (Ctrl+N), Open File... (Ctrl+O), Open Folder..., Save File (Ctrl+S), Save File As... (Ctrl+Shift+S), Save All Files, Close File (Ctrl+W), Close All Files, Close Folder, Close All Folders, Exit (Ctrl+Q) |
+| Edit (Alt+E) | Undo (Ctrl+Z), Redo (Ctrl+Y, Ctrl+Shift+Z), Cut (Ctrl+X), Copy (Ctrl+C), Paste (Ctrl+V, Shift+Ins), Select All (Ctrl+A); Advanced: Duplicate (Ctrl+Shift+D), Copy Line (Ctrl+Ins), Delete Line (Ctrl+Shift+K), Cut Line (Shift+Del), Move Line Up / Down (Ctrl+Shift+↑ / ↓), Copy Line Up / Down (Ctrl+Alt+↑ / ↓), Join Lines (Ctrl+J), Insert Line Before / After (Ctrl+Shift+Enter / Ctrl+Enter); Goto: Go to Line (Ctrl+L), Go to Matching Brace (Ctrl+E); Code Complete (Ctrl+Space), Toggle Comment (Ctrl+/), Go to Definition (F2, Ctrl+Shift+J) |
+| Find (Alt+I) | Find (Ctrl+F), Find Next (F3, Ctrl+G), Find Previous (Shift+F3, Ctrl+Shift+G), Replace (Ctrl+H), File Search (Ctrl+Shift+F) |
+| View (Alt+V) | Hide SideBar (Alt+0); Output Windows: Build Output (Alt+1), Search Result (Alt+2); Navigate Backward / Forward (Alt+← / Alt+→), Options... |
+| Tools (Alt+T) | Quick Open File (Ctrl+P), Quick Open Symbol (Ctrl+Shift+O) |
+| Build (Alt+B) | Build Configuration...; Optimize: Debug, Release Safe, Release Fast, Release Small; Stop Action (F8), Clear Output, Build (Ctrl+B, F7), Build and Run (Ctrl+R, Ctrl+F7), Test (Ctrl+T) |
+| Backup (Alt+K) | Backup Options..., Take Backup |
+| Help (Alt+H) | About zedit |
+
+Commands without a menu item: Next Error (F4), Previous Error (Shift+F4),
+next / previous tab (Ctrl+Tab, Alt+. / Ctrl+Shift+Tab, Alt+,) and Next
+Panel (F6).
 
 ## Keys
 
@@ -40,10 +145,81 @@ These are the default keys. The keys of every menu command (and of the
 tab, panel and error commands) can be changed in View > Options >
 Keyboard.
 
+### Anywhere
+
+| Key | Action |
+|---|---|
+| F10 | select the menu bar |
+| Alt+F, E, I, V, T, B, K, H | open the File, Edit, Find, View, Tools, Build, Backup or Help menu (a panel's own Alt keys come first) |
+| Shift+F10, Menu | open the context menu of the folder view, the editor or the tab bar |
+| F6 | move the focus to the next panel |
+| Alt+0 | hide / show the folder view |
+| Alt+1 / Alt+2 | show the Output / Search Result panel at the bottom |
+| Ctrl+B, F7 | `zig build` |
+| Ctrl+R, Ctrl+F7 | `zig build run`; a running command is stopped first |
+| Ctrl+T | `zig build test` |
+| F8 | stop the running command |
+| F4 / Shift+F4 | jump to the next / previous error or warning |
+| Ctrl+S | save (asks for a name if the file has none) |
+| Ctrl+Shift+S | save as (needs a terminal that tells it from Ctrl+S) |
+| Ctrl+N | new file |
+| Ctrl+O | open a file |
+| Ctrl+W | close the current file; asks first if it has unsaved changes |
+| Ctrl+Q | quit; asks about each file with unsaved changes (press twice while a build runs) |
+| Ctrl+Tab, Alt+. / Ctrl+Shift+Tab, Alt+, | next / previous tab (Ctrl+Tab needs a terminal that can send it) |
+| Alt+← / Alt+→ | navigate backward / forward through the navigation history |
+| Ctrl+P | go to file (Quick Open; ↑ ↓ choose, Enter opens, Escape closes) |
+| Ctrl+L | go to line (Quick Open with `:`; Enter goes, Escape closes) |
+| Ctrl+Shift+O | go to a symbol of the file (Quick Open with `@`; ↑ ↓ choose and go, Enter goes or folds, Escape closes) |
+| F2, Ctrl+Shift+J | go to the definition of the name under the cursor (Alt+← comes back) |
+| Ctrl+F | open the find panel with the selection or the word under the cursor |
+| Ctrl+H | open the find panel in replace mode (needs a terminal that tells Ctrl+H from Backspace) |
+| F3, Ctrl+G / Shift+F3, Ctrl+Shift+G | find next / previous |
+| Escape | close the find panel |
+| Ctrl+Shift+F | File Search form (needs a terminal that tells it from Ctrl+F; otherwise Alt+2, then Alt+N) |
+
+### Editor
+
+| Key | Action |
+|---|---|
+| arrows, End, PgUp, PgDn | move the cursor; with Shift, select |
+| Home | first non-blank character, then column 0; with Shift, select |
+| Ctrl+← / Ctrl+→ | previous / next word; with Shift, select |
+| Ctrl+Home / Ctrl+End | start / end of the file; with Shift, select |
+| Ctrl+↑ / Ctrl+↓, Ctrl+PgUp / Ctrl+PgDn | scroll without moving the cursor |
+| Ctrl+A | select all |
+| Ctrl+Z | undo |
+| Ctrl+Y, Ctrl+Shift+Z | redo |
+| Ctrl+C / Ctrl+X | copy / cut the selection |
+| Ctrl+V, Shift+Ins | paste |
+| Ctrl+Ins / Shift+Del | copy / cut the selection, or the whole line |
+| Ctrl+Backspace / Ctrl+Delete | delete to the previous / next word |
+| Enter, Shift+Enter | new line with indentation (see Behavior) |
+| Ctrl+Enter / Ctrl+Shift+Enter | insert a line after / before the current one |
+| Tab / Shift+Tab | indent / unindent at the cursor, or the selected lines |
+| Backspace | after a space: unindent; between an empty pair: delete both; otherwise delete one character |
+| Insert | toggle overwrite mode (`[Over]` in the status bar, block cursor instead of the thin line) |
+| Ctrl+Shift+K | delete the selection, or the line |
+| Ctrl+Shift+D | duplicate the selection, or the line |
+| Ctrl+Shift+↑ / ↓ | move the selected lines up / down |
+| Ctrl+Alt+↑ / ↓ | copy the selected lines up / down |
+| Ctrl+J | join lines |
+| Ctrl+/ | toggle comments on the selected lines |
+| Ctrl+E | go to the matching bracket |
+| Ctrl+Space | code completion (legacy terminals send it as Ctrl+@, which works too) |
+
+### Completion popup
+
+| Key | Action |
+|---|---|
+| ↑ ↓ PgUp PgDn, Ctrl+N / Ctrl+P | choose an item (↑ ↓ and Ctrl+N/P wrap around) |
+| Enter, Tab | insert the item |
+| Escape, Shift+Tab | close the popup |
+
+### Menus, dialogs and popups
+
 | Key | Where | Action |
 |---|---|---|
-| F10 | anywhere | select the menu bar |
-| Alt+F, E, I, V, T, B, K, H | anywhere | open the File, Edit, Find, View, Tools, Build, Backup or Help menu (a panel's own Alt keys come first) |
 | ← → | menu bar | previous / next menu |
 | ↑ ↓ Home End, a letter | menu | choose an item; a letter selects the next item starting with it |
 | Enter, → / ← | menu | run the item or open its submenu / close the submenu |
@@ -53,67 +229,30 @@ Keyboard.
 | Space, Enter / Enter | Options | toggle a check box / edit a number or a command's keys (Enter keeps, Escape drops) |
 | Escape | Options | close without applying (Cancel) |
 | ↑ ↓ PgUp PgDn / Enter | path popup | choose an entry of the folder / go into the folder, or take the file; with no entry chosen, accept the path |
-| F6 | anywhere | move the focus to the next panel |
-| Alt+0 | anywhere | hide / show the folder view |
-| Ctrl+B, F7 | anywhere | `zig build` |
-| Ctrl+R, Ctrl+F7 | anywhere | `zig build run`; a running command is stopped first |
-| Ctrl+T | anywhere | `zig build test` |
-| F8 | anywhere | stop the running command |
-| F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
-| Ctrl+S | anywhere | save (asks for a name if the file has none) |
-| Ctrl+Shift+S | anywhere | save as (needs a terminal that tells it from Ctrl+S) |
-| Ctrl+N | anywhere | new file |
-| Ctrl+O | anywhere | open a file |
-| Ctrl+Q | anywhere | quit; asks about each file with unsaved changes (press twice while a build runs) |
-| Alt+← / Alt+→ | anywhere | navigate backward / forward through the navigation history |
-| Ctrl+W | anywhere | close the current file; asks first if it has unsaved changes |
-| Ctrl+Tab, Alt+. / Ctrl+Shift+Tab, Alt+, | anywhere | next / previous tab (Ctrl+Tab needs a terminal that can send it) |
-| Ctrl+P | anywhere | go to file (Quick Open; ↑ ↓ choose, Enter opens, Escape closes) |
-| Ctrl+L | anywhere | go to line (Quick Open with `:`; Enter goes, Escape closes) |
-| Ctrl+Shift+O | anywhere | go to a symbol of the file (Quick Open with `@`; ↑ ↓ choose and go, Enter goes or folds, Escape closes) |
-| F2, Ctrl+Shift+J | anywhere | go to the definition of the name under the cursor (Alt+← comes back) |
-| Ctrl+F | anywhere | open the find panel with the selection or the word under the cursor |
-| Ctrl+H | anywhere | open the find panel in replace mode (needs a terminal that tells Ctrl+H from Backspace) |
-| F3, Ctrl+G / Shift+F3, Ctrl+Shift+G | anywhere | find next / previous |
-| Escape | anywhere | close the find panel |
-| Ctrl+Shift+F | anywhere | File Search form (needs a terminal that tells it from Ctrl+F; otherwise Alt+2, then Alt+N) |
-| Alt+1 / Alt+2 | anywhere | show the Output / Search Result panel at the bottom |
-| ↑ ↓ PgUp PgDn Home End | folder view | move the selection |
-| Enter | folder view | open a file, or expand/collapse a folder |
-| → ← | folder view | expand / collapse; ← on a file selects its folder |
-| arrows, End, PgUp, PgDn | editor | move the cursor; with Shift, select |
-| Home | editor | first non-blank character, then column 0; with Shift, select |
-| Ctrl+← / Ctrl+→ | editor | previous / next word; with Shift, select |
-| Ctrl+Home / Ctrl+End | editor | start / end of the file; with Shift, select |
-| Ctrl+A | editor | select all |
-| Ctrl+Z | editor | undo |
-| Ctrl+Y, Ctrl+Shift+Z | editor | redo |
-| Ctrl+C / Ctrl+X | editor | copy / cut the selection |
-| Ctrl+V, Shift+Ins | editor | paste |
-| Ctrl+Ins / Shift+Del | editor | copy / cut the selection, or the whole line |
-| Ctrl+Backspace / Ctrl+Delete | editor | delete to the previous / next word |
-| Ctrl+↑ / Ctrl+↓, Ctrl+PgUp / Ctrl+PgDn | editor | scroll without moving the cursor |
-| Enter, Shift+Enter | editor | new line with indentation (see Behavior) |
-| Ctrl+Enter / Ctrl+Shift+Enter | editor | insert a line after / before the current one |
-| Tab / Shift+Tab | editor | indent / unindent at the cursor, or the selected lines |
-| Backspace | editor | after a space: unindent; between an empty pair: delete both; otherwise delete one character |
-| Insert | editor | toggle overwrite mode (`[Over]` in the status bar, block cursor instead of the thin line) |
-| Ctrl+Shift+K | editor | delete the selection, or the line |
-| Ctrl+Shift+D | editor | duplicate the selection, or the line |
-| Ctrl+Shift+↑ / ↓ | editor | move the selected lines up / down |
-| Ctrl+Alt+↑ / ↓ | editor | copy the selected lines up / down |
-| Ctrl+J | editor | join lines |
-| Ctrl+/ | editor | toggle comments on the selected lines |
-| Ctrl+E | editor | go to the matching bracket |
-| Ctrl+Space | editor | code completion (legacy terminals send it as Ctrl+@, which works too) |
-| ↑ ↓ PgUp PgDn, Ctrl+N / Ctrl+P | completion popup | choose an item (↑ ↓ and Ctrl+N/P wrap around) |
-| Enter, Tab / Escape, Shift+Tab | completion popup | insert the item / close the popup |
+
+### Folder view
+
+| Key | Action |
+|---|---|
+| ↑ ↓ PgUp PgDn Home End | move the selection |
+| Enter | open a file, or expand/collapse a folder |
+| → ← | expand / collapse; ← on a file selects its folder |
+
+### Output and the build popup
+
+| Key | Where | Action |
+|---|---|---|
 | ↑ ↓ PgUp PgDn Home End | output | select a line |
+| Enter | output | open the selected error location, or send the input line |
+| typing, Ctrl+D | output | input for a running program; Ctrl+D closes its stdin |
 | ↑ ↓ PgUp PgDn Home End, Enter | build popup | choose a step, run it |
 | Tab / Shift+Tab | build popup | next / previous field (steps, build arguments, run arguments) |
 | Enter / Escape | build popup fields | keep the arguments / restore them and close |
-| Enter | output | open the selected error location, or send the input line |
-| typing, Ctrl+D | output | input for a running program; Ctrl+D closes its stdin |
+
+### Find panel and File Search
+
+| Key | Where | Action |
+|---|---|---|
 | Enter | find panel | find next (find field) / replace and select the next match (replace field) |
 | Alt+Enter | find panel | replace all |
 | Tab | find panel | switch between the find and replace fields |
@@ -126,6 +265,21 @@ Keyboard.
 | ↑ ↓ PgUp PgDn Home End, ← → | search results | move; collapse / expand a file |
 | Enter | search results | open the result (or collapse/expand a file) |
 | Escape / Alt+N | search results | cancel the running search / new search |
+
+### Mouse
+
+| Action | Where | Result |
+|---|---|---|
+| click / Shift+click | editor | place the cursor / extend the selection |
+| double / triple click | editor | select a word / the line |
+| drag | editor | select by characters, words or lines; on the line numbers, select lines |
+| Ctrl+click | editor | go to the definition |
+| wheel | editor, lists | scroll three lines |
+| Alt+wheel | editor | scroll sideways |
+| click / middle click | tab | switch to it / close it |
+| right click | folder view, editor, tab | context menu |
+| drag a border | between panels | resize the panels |
+| Shift with any of these | anywhere | the terminal's own text selection |
 
 ## Behavior
 
@@ -191,8 +345,8 @@ Keyboard.
   Files with several hard links, files whose owner cannot be reproduced, and
   files in read-only directories are overwritten in place instead. Ctrl+S on
   an unmodified file does nothing.
-- **Menus:** the bar on the top row has File, Edit, Find, View, Tools, Build
-  and Help, with each item's key on its right. Items that cannot run are
+- **Menus:** the bar on the top row has File, Edit, Find, View, Tools, Build,
+  Backup and Help, with each item's key on its right. Items that cannot run are
   shown dimmed and skipped: Undo and Redo without history, Navigate
   Backward and Forward at the ends of the history, the folder items with
   no folder open, the build items for an untitled file and Stop Action
@@ -423,6 +577,15 @@ Keyboard.
   same or other folders' files, copy the path). Delete and Move To Trash
   ask first; Move To Trash appears when there is a trash folder.
 
+## Files zedit writes
+
+| Path | What |
+|---|---|
+| `$XDG_CONFIG_HOME/zedit/settings.json` (else `~/.config/zedit/`) | options, keys, check boxes, each project's build settings; written by zedit, not meant for editing by hand |
+| `$XDG_CONFIG_HOME/zedit/themes/*.json` | color schemes copied by View > Options > Color Style > Edit, edited in zedit |
+| `<project>/.backupignore` | what backups leave out; written by Backup > Backup Options, edited in zedit |
+| `~/backups/<yyyy-MM-dd_hh-mm>/<folder>.tar.gz` | backups |
+
 ## Differences from LiteIDE
 
 - **Keys:** F8 stops the running command (there is no default key for Stop
@@ -525,3 +688,16 @@ Keyboard.
 - [x] Menu bar; opening several folders
 - [x] Settings and keys in View > Options (no configuration files to edit)
 - [x] Color schemes, editable in the editor
+
+---
+
+Built with [Claude Code](https://claude.com/claude-code). I defined the
+features and requirements, chose the tools (Zig, libvaxis), reviewed the
+results and tested the app; Claude wrote most of the code.
+
+## License
+
+zedit is released under the [MIT License](LICENSE). The color schemes in
+`src/themes/` come from the original IDE (`terminal.json` is derived from
+its default scheme) and keep its license, the GNU LGPL 2.1
+(`src/themes/LICENSE.LGPL`).
