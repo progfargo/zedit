@@ -115,6 +115,73 @@ line_states: std.ArrayList(syntax.State) = .empty,
 highlight_buffer: std.ArrayList(u8) = .empty,
 spans: std.ArrayList(syntax.Span) = .empty,
 
+/// Counts every change to the text; the document version the language
+/// server sees.
+version: i64 = 0,
+/// Counts saves, so the owner can tell the language server.
+saves: u64 = 0,
+/// The language server's view of this file; kept by App.
+lsp: LspDocument = .{},
+/// Highlighting from the language server, sorted by position; moved along
+/// with edits until the server sends new tokens.
+semantic_tokens: std.ArrayList(SemanticToken) = .empty,
+/// Scratch line for positions of recorded changes.
+change_line: std.ArrayList(u8) = .empty,
+
+pub const SemanticToken = struct {
+    row: usize,
+    /// Byte columns in the line.
+    start: usize,
+    end: usize,
+    category: syntax.Category,
+};
+
+/// A position as the language server counts it: the line, and the column
+/// both in bytes and in UTF-16 units.
+pub const LspPosition = struct {
+    line: usize,
+    byte: usize,
+    utf16: usize,
+};
+
+/// A change to send to the language server: `text` replaced the range.
+pub const TextChange = struct {
+    start: LspPosition,
+    end: LspPosition,
+    /// Owned.
+    text: []u8,
+};
+
+pub const LspDocument = struct {
+    /// Set while the document is open on a server; owned.
+    uri: ?[]u8 = null,
+    /// The editor path the document was opened for; owned.
+    path: ?[]u8 = null,
+    server: u8 = 0,
+    /// Changes since the server last heard of the text.
+    changes: std.ArrayList(TextChange) = .empty,
+    /// The text was replaced as a whole; send all of it.
+    resync: bool = false,
+    saves_sent: u64 = 0,
+    /// A semantic token request is waiting for its answer.
+    tokens_pending: bool = false,
+    /// The tokens are out of date; ask again.
+    tokens_wanted: bool = false,
+
+    pub fn clearChanges(document: *LspDocument, allocator: Allocator) void {
+        for (document.changes.items) |change| allocator.free(change.text);
+        document.changes.clearRetainingCapacity();
+    }
+
+    pub fn deinit(document: *LspDocument, allocator: Allocator) void {
+        document.clearChanges(allocator);
+        document.changes.deinit(allocator);
+        if (document.uri) |uri| allocator.free(uri);
+        if (document.path) |path| allocator.free(path);
+        document.* = .{};
+    }
+};
+
 pub fn init(allocator: Allocator) Allocator.Error!Editor {
     return .{
         .allocator = allocator,
@@ -131,6 +198,9 @@ pub fn deinit(self: *Editor) void {
     self.line_states.deinit(self.allocator);
     self.highlight_buffer.deinit(self.allocator);
     self.spans.deinit(self.allocator);
+    self.lsp.deinit(self.allocator);
+    self.semantic_tokens.deinit(self.allocator);
+    self.change_line.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -157,6 +227,7 @@ pub fn open(self: *Editor, io: std.Io, path: []const u8) !void {
     self.indent = detectIndent(self.rope, path);
     self.language = syntax.languageForPath(path);
     self.line_states.clearRetainingCapacity();
+    self.textReplaced();
     self.row = 0;
     self.col = 0;
     self.anchor = null;
@@ -267,6 +338,7 @@ pub fn save(self: *Editor, io: std.Io) !void {
     try file_save.save(io, self.allocator, path, self.rope);
     self.undo.markSaved();
     self.modified = false;
+    self.saves += 1;
     self.recordDiskState(io);
 }
 
@@ -280,6 +352,7 @@ pub fn saveAs(self: *Editor, io: std.Io, path: []const u8) !void {
     self.path = new_path;
     self.language = syntax.languageForPath(new_path);
     self.line_states.clearRetainingCapacity();
+    self.saves += 1;
     self.undo.markSaved();
     self.modified = false;
     self.recordDiskState(io);
@@ -373,14 +446,205 @@ fn undoRedo(self: *Editor, which: enum { undo, redo }) !void {
 
 fn replayInsert(self: *Editor, offset: usize, text: []const u8) Allocator.Error!void {
     const row = self.rope.lineOf(offset);
+    const position = try self.lspPosition(offset);
+    if (self.lsp.uri != null) try self.lsp.changes.ensureUnusedCapacity(self.allocator, 1);
+    const owned: []u8 = if (self.lsp.uri != null) try self.allocator.dupe(u8, text) else &.{};
+    errdefer self.allocator.free(owned);
     try self.rope.insert(offset, text);
+    if (self.lsp.uri != null) self.lsp.changes.appendAssumeCapacity(.{ .start = position, .end = position, .text = owned });
+    self.shiftTokensForInsert(position.line, position.byte, text);
+    self.version += 1;
     self.invalidateHighlight(row);
 }
 
 fn replayRemove(self: *Editor, start: usize, end: usize) Allocator.Error!void {
     const row = self.rope.lineOf(start);
+    const from = try self.lspPosition(start);
+    const to = try self.lspPosition(end);
+    if (self.lsp.uri != null) try self.lsp.changes.ensureUnusedCapacity(self.allocator, 1);
     try self.rope.delete(start, end);
+    if (self.lsp.uri != null) self.lsp.changes.appendAssumeCapacity(.{ .start = from, .end = to, .text = &.{} });
+    self.shiftTokensForDelete(from.line, from.byte, to.line, to.byte);
+    self.version += 1;
     self.invalidateHighlight(row);
+}
+
+/// The text was replaced as a whole (a file was loaded into the editor).
+fn textReplaced(self: *Editor) void {
+    self.version += 1;
+    self.semantic_tokens.clearRetainingCapacity();
+    self.lsp.clearChanges(self.allocator);
+    self.lsp.resync = true;
+}
+
+fn lspPosition(self: *Editor, offset: usize) Allocator.Error!LspPosition {
+    const row = self.rope.lineOf(offset);
+    const byte = offset - self.rope.lineStart(row);
+    var utf16: usize = byte;
+    if (self.lsp.uri != null) {
+        self.change_line.clearRetainingCapacity();
+        try self.rope.appendRange(self.allocator, self.rope.lineStart(row), offset, &self.change_line);
+        utf16 = utf16Length(self.change_line.items);
+    }
+    return .{ .line = row, .byte = byte, .utf16 = utf16 };
+}
+
+/// The length of UTF-8 text in UTF-16 units; an invalid byte counts as one
+/// unit.
+pub fn utf16Length(text: []const u8) usize {
+    var units: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        if (i + len <= text.len) {
+            if (std.unicode.utf8Decode(text[i .. i + len])) |cp| {
+                units += if (cp >= 0x10000) 2 else 1;
+                i += len;
+                continue;
+            } else |_| {}
+        }
+        units += 1;
+        i += 1;
+    }
+    return units;
+}
+
+/// The byte column of UTF-16 column `units` in `line`.
+pub fn byteOfUtf16(line: []const u8, units: usize) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < line.len and count < units) {
+        const len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        if (i + len <= line.len) {
+            if (std.unicode.utf8Decode(line[i .. i + len])) |cp| {
+                count += if (cp >= 0x10000) 2 else 1;
+                i += len;
+                continue;
+            } else |_| {}
+        }
+        count += 1;
+        i += 1;
+    }
+    return i;
+}
+
+fn shiftTokensForInsert(self: *Editor, row: usize, col: usize, text: []const u8) void {
+    if (self.semantic_tokens.items.len == 0) return;
+    const new_lines = std.mem.count(u8, text, "\n");
+    const last_length = if (std.mem.lastIndexOfScalar(u8, text, '\n')) |i| text.len - i - 1 else text.len;
+    var kept: usize = 0;
+    for (self.semantic_tokens.items) |token| {
+        var t = token;
+        if (t.row == row and t.end > col) {
+            if (t.start >= col) {
+                t.row += new_lines;
+                if (new_lines == 0) {
+                    t.start += text.len;
+                    t.end += text.len;
+                } else {
+                    t.start = t.start - col + last_length;
+                    t.end = t.end - col + last_length;
+                }
+            } else if (new_lines == 0) {
+                // Typed inside the token: it grows.
+                t.end += text.len;
+            } else continue;
+        } else if (t.row > row) {
+            t.row += new_lines;
+        }
+        self.semantic_tokens.items[kept] = t;
+        kept += 1;
+    }
+    self.semantic_tokens.shrinkRetainingCapacity(kept);
+}
+
+fn shiftTokensForDelete(self: *Editor, start_row: usize, start_col: usize, end_row: usize, end_col: usize) void {
+    if (self.semantic_tokens.items.len == 0) return;
+    var kept: usize = 0;
+    for (self.semantic_tokens.items) |token| {
+        var t = token;
+        if (t.row < start_row or (t.row == start_row and t.end <= start_col)) {
+            // Before the deleted range.
+        } else if (t.row > end_row) {
+            t.row -= end_row - start_row;
+        } else if (t.row == end_row and t.start >= end_col) {
+            t.row = start_row;
+            t.start = start_col + (t.start - end_col);
+            t.end = start_col + (t.end - end_col);
+        } else if (start_row == end_row and t.start <= start_col and t.end >= end_col) {
+            // Deleted inside the token: it shrinks.
+            t.end -= end_col - start_col;
+            if (t.end == t.start) continue;
+        } else continue;
+        self.semantic_tokens.items[kept] = t;
+        kept += 1;
+    }
+    self.semantic_tokens.shrinkRetainingCapacity(kept);
+}
+
+/// Replaces the highlighting with the server's tokens (LSP's relative
+/// encoding: line delta, start delta, length, type, modifiers), given the
+/// server's position encoding and a way to tell token categories.
+pub fn setSemanticTokens(
+    self: *Editor,
+    data: []const u32,
+    utf16: bool,
+    context: anytype,
+    comptime categoryOf: fn (@TypeOf(context), u32, u32) ?syntax.Category,
+) !void {
+    self.semantic_tokens.clearRetainingCapacity();
+    const line_count = self.rope.lineCount();
+    var row: usize = 0;
+    var start: usize = 0;
+    var line_row: ?usize = null;
+    var i: usize = 0;
+    while (i + 5 <= data.len) : (i += 5) {
+        if (data[i] != 0) start = 0;
+        row += data[i];
+        start += data[i + 1];
+        if (row >= line_count) break;
+        const category = categoryOf(context, data[i + 3], data[i + 4]) orelse continue;
+        const line_length = self.contentLength(row);
+        var from = start;
+        var to = start + data[i + 2];
+        if (utf16) {
+            if (line_row != row) {
+                self.change_line.clearRetainingCapacity();
+                try self.rope.appendRange(self.allocator, self.rope.lineStart(row), self.contentEnd(row), &self.change_line);
+                line_row = row;
+            }
+            from = byteOfUtf16(self.change_line.items, from);
+            to = byteOfUtf16(self.change_line.items, to);
+        }
+        from = @min(from, line_length);
+        to = @min(to, line_length);
+        if (from >= to) continue;
+        try self.semantic_tokens.append(self.allocator, .{ .row = row, .start = from, .end = to, .category = category });
+    }
+}
+
+/// The whole text, for the language server.
+pub fn appendText(self: *Editor, out: *std.ArrayList(u8)) !void {
+    try self.rope.appendRange(self.allocator, 0, self.rope.len(), out);
+}
+
+/// The semantic tokens of `row` as highlighting spans.
+fn tokenSpans(self: *Editor, row: usize, out: *std.ArrayList(syntax.Span), allocator: Allocator) !void {
+    const tokens = self.semantic_tokens.items;
+    var low: usize = 0;
+    var high: usize = tokens.len;
+    while (low < high) {
+        const mid = (low + high) / 2;
+        if (tokens[mid].row < row) low = mid + 1 else high = mid;
+    }
+    var end: usize = 0;
+    for (tokens[low..]) |token| {
+        if (token.row != row) break;
+        // Spans must not overlap.
+        if (token.start < end) continue;
+        try out.append(allocator, .{ .start = token.start, .end = token.end, .category = token.category });
+        end = token.end;
+    }
 }
 
 fn dispatchKey(self: *Editor, key: Key) !void {
@@ -2197,7 +2461,7 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
     if (self.follow_cursor) self.scrollToShowCursor(cursor_column, cursor_width, win.height, text_width);
 
     const selected = self.selection();
-    var state = try self.lineStartState(self.scroll_row);
+    var token_spans: std.ArrayList(syntax.Span) = .empty;
     var screen_row: u16 = 0;
     while (screen_row < win.height) : (screen_row += 1) {
         const row = self.scroll_row + screen_row;
@@ -2212,11 +2476,9 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
 
         var line: std.ArrayList(u8) = .empty;
         try self.rope.appendRange(arena, self.rope.lineStart(row), self.contentEnd(row), &line);
-        self.spans.clearRetainingCapacity();
-        state = try syntax.highlightLine(self.allocator, self.language, line.items, state, &self.spans);
-        if (self.language.hasMultilineState() and self.line_states.items.len == row) {
-            try self.line_states.append(self.allocator, state);
-        }
+        // Colors come only from the language server.
+        token_spans.clearRetainingCapacity();
+        try self.tokenSpans(row, &token_spans, arena);
         const text_win = win.child(.{ .x_off = gutter_width, .y_off = screen_row, .height = 1 });
         const line_selection: ?LineSelection = if (selected) |range| blk: {
             const line_start = self.rope.lineStart(row);
@@ -2230,7 +2492,7 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
             };
         } else null;
         const marks = try self.findMarks(line.items, arena);
-        drawLine(text_win, line.items, self.spans.items, marks, line_selection, self.scroll_column, self.width_method, theme);
+        drawLine(text_win, line.items, token_spans.items, marks, line_selection, self.scroll_column, self.width_method, theme);
     }
 
     const cursor_visible = self.row >= self.scroll_row and self.row < self.scroll_row + win.height and
@@ -3201,4 +3463,65 @@ test "overwrite mode replaces the character under the cursor" {
     try expectText(&editor, "XYZW\nd");
     try press(&editor, Key.insert, .{});
     try testing.expect(!editor.overwrite);
+}
+
+test "language server changes are recorded with both column units" {
+    var editor = try editorWithText("aé\nb");
+    defer editor.deinit();
+    editor.lsp.uri = try testing.allocator.dupe(u8, "file:///x");
+    editor.row = 0;
+    editor.col = 3;
+    try typeText(&editor, "x");
+    try editor.handleKey(.{ .codepoint = Key.backspace });
+    try testing.expectEqual(2, editor.lsp.changes.items.len);
+    const insert = editor.lsp.changes.items[0];
+    try testing.expectEqual(3, insert.start.byte);
+    try testing.expectEqual(2, insert.start.utf16);
+    try testing.expectEqualStrings("x", insert.text);
+    const delete = editor.lsp.changes.items[1];
+    try testing.expectEqual(3, delete.start.byte);
+    try testing.expectEqual(4, delete.end.byte);
+    try testing.expectEqual(3, delete.end.utf16);
+    try testing.expectEqualStrings("", delete.text);
+    try testing.expectEqual(2, editor.version);
+}
+
+fn categoryForTest(_: void, token_type: u32, _: u32) ?syntax.Category {
+    return if (token_type == 0) .keyword else .string;
+}
+
+test "semantic tokens decode and follow edits" {
+    var editor = try editorWithText("const s = \"é\";\nconst t = 1;");
+    defer editor.deinit();
+    // UTF-16 columns: "é" is one unit but two bytes.
+    const data = [_]u32{ 0, 0, 5, 0, 0, 0, 10, 3, 1, 0, 1, 0, 5, 0, 0 };
+    try editor.setSemanticTokens(&data, true, {}, categoryForTest);
+    const tokens = editor.semantic_tokens.items;
+    try testing.expectEqual(3, tokens.len);
+    try testing.expectEqual(SemanticToken{ .row = 0, .start = 10, .end = 14, .category = .string }, tokens[1]);
+    try testing.expectEqual(SemanticToken{ .row = 1, .start = 0, .end = 5, .category = .keyword }, tokens[2]);
+
+    // A new line before the string moves it and the next line's token.
+    editor.row = 0;
+    editor.col = 6;
+    try editor.handleKey(.{ .codepoint = Key.enter });
+    try testing.expectEqual(SemanticToken{ .row = 0, .start = 0, .end = 5, .category = .keyword }, editor.semantic_tokens.items[0]);
+    try testing.expectEqual(1, editor.semantic_tokens.items[1].row);
+    try testing.expectEqual(2, editor.semantic_tokens.items[2].row);
+    // Typing inside a token grows it; deleting the line break joins back.
+    try editor.undoRedo(.undo);
+    try testing.expectEqual(SemanticToken{ .row = 0, .start = 10, .end = 14, .category = .string }, editor.semantic_tokens.items[1]);
+    try testing.expectEqual(1, editor.semantic_tokens.items[2].row);
+    editor.row = 0;
+    editor.col = 2;
+    try typeText(&editor, "nn");
+    try testing.expectEqual(SemanticToken{ .row = 0, .start = 0, .end = 7, .category = .keyword }, editor.semantic_tokens.items[0]);
+    try testing.expectEqual(12, editor.semantic_tokens.items[1].start);
+}
+
+test "utf16 helpers" {
+    try testing.expectEqual(4, utf16Length("aé😀"));
+    try testing.expectEqual(3, byteOfUtf16("aé😀", 2));
+    try testing.expectEqual(7, byteOfUtf16("aé😀", 4));
+    try testing.expectEqual(7, byteOfUtf16("aé😀", 9));
 }

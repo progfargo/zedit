@@ -28,6 +28,8 @@ const Regex = @import("Regex.zig");
 const PathPrompt = @import("PathPrompt.zig");
 const FileWatcher = @import("FileWatcher.zig");
 const BuildMenu = @import("BuildMenu.zig");
+const LspClient = @import("LspClient.zig");
+const syntax = @import("syntax.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -103,11 +105,37 @@ build_line: std.ArrayList(u8) = .empty,
 queued_command: ?BuildCommand = null,
 /// The step of a `.step` command; owned.
 build_step: std.ArrayList(u8) = .empty,
+/// The language servers, started when a file of their language is open.
+lsp_clients: std.EnumArray(LspServer, LspClient),
+/// The tree root as an absolute path, for the servers; owned.
+lsp_root: ?[:0]u8 = null,
+lsp_events: std.ArrayList(LspClient.Event) = .empty,
 build_started: std.Io.Timestamp = undefined,
 /// Scratch buffer for output collected from the runner.
 build_output: std.ArrayList(u8) = .empty,
 
 pub const Bottom = enum { output, search };
+
+/// The language servers zedit knows; looked up on PATH.
+pub const LspServer = enum {
+    zls,
+    clangd,
+
+    fn forLanguage(language: syntax.Language) ?LspServer {
+        return switch (language) {
+            .zig => .zls,
+            .c, .cpp => .clangd,
+            .plain => null,
+        };
+    }
+
+    fn languageName(server: LspServer) []const u8 {
+        return switch (server) {
+            .zls => "Zig",
+            .clangd => "C and C++",
+        };
+    }
+};
 
 /// What a build key or the build popup runs: `zig build` with a step.
 const BuildCommand = enum {
@@ -185,6 +213,10 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .path_prompt = PathPrompt.init(allocator),
         .watcher = FileWatcher.init(allocator, io),
         .build_menu = BuildMenu.init(allocator, io),
+        .lsp_clients = .init(.{
+            .zls = LspClient.init(allocator, io, "zls"),
+            .clangd = LspClient.init(allocator, io, "clangd"),
+        }),
     };
     try app.editors.append(allocator, editor);
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
@@ -217,6 +249,10 @@ pub fn deinit(self: *App) void {
     self.build_menu.deinit();
     self.build_line.deinit(self.allocator);
     self.build_step.deinit(self.allocator);
+    for (&self.lsp_clients.values) |*client| client.deinit();
+    for (self.lsp_events.items) |event| event.deinit(self.allocator);
+    self.lsp_events.deinit(self.allocator);
+    if (self.lsp_root) |root| self.allocator.free(root);
     self.* = undefined;
 }
 
@@ -225,6 +261,7 @@ pub fn deinit(self: *App) void {
 pub fn shutdown(self: *App) void {
     self.runner.shutdown();
     self.build_menu.lister.shutdown();
+    for (&self.lsp_clients.values) |*client| client.stop();
     self.file_search.stop();
     self.quick_open.finder.stop();
     self.watcher.stop();
@@ -253,6 +290,9 @@ pub fn handleKey(self: *App, key: Key) void {
 /// goes on with changed files once no question is open. main.zig calls it
 /// once at start.
 pub fn afterEvent(self: *App) void {
+    self.syncLsp() catch |err| {
+        self.output.print(.err, "Language server: {s}", .{@errorName(err)});
+    };
     self.syncWatches() catch |err| {
         self.output.print(.err, "Watching files failed: {s}", .{@errorName(err)});
     };
@@ -613,6 +653,7 @@ fn newEditor(self: *App) !*Editor {
 }
 
 fn destroyEditor(self: *App, editor: *Editor) void {
+    self.closeDocument(editor);
     editor.deinit();
     self.allocator.destroy(editor);
 }
@@ -1142,6 +1183,173 @@ fn continueQuit(self: *App) void {
 }
 
 // ---------------------------------------------------------------------------
+// Language servers
+// ---------------------------------------------------------------------------
+
+const LspPosition = struct { line: usize, character: usize };
+const LspRange = struct { start: LspPosition, end: LspPosition };
+const RangeChange = struct { range: LspRange, text: []const u8 };
+const FullChange = struct { text: []const u8 };
+const DocumentId = struct { uri: []const u8 };
+
+/// Brings every open file's document on the language servers up to date:
+/// opens, changes, saves and closes documents and asks for highlighting.
+fn syncLsp(self: *App) !void {
+    for (self.editors.items) |editor| try self.syncDocument(editor);
+}
+
+fn syncDocument(self: *App, editor: *Editor) !void {
+    const server = LspServer.forLanguage(editor.language);
+    // A file saved under another name or language is a new document.
+    if (editor.lsp.uri != null) {
+        const same_path = if (editor.path) |path| std.mem.eql(u8, path, editor.lsp.path.?) else false;
+        if (!same_path or server == null or @backingInt(server.?) != editor.lsp.server) self.closeDocument(editor);
+    }
+    const kind = server orelse return;
+    const path = editor.path orelse return;
+    const client = self.lsp_clients.getPtr(kind);
+    if (client.state == .stopped) try self.startServer(kind);
+    if (client.state != .ready) return;
+
+    if (editor.lsp.uri == null) {
+        const absolute = std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.allocator) catch return;
+        defer self.allocator.free(absolute);
+        const uri = try LspClient.pathToUri(self.allocator, absolute);
+        errdefer self.allocator.free(uri);
+        const path_copy = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(path_copy);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.allocator);
+        try editor.appendText(&text);
+        try client.notify("textDocument/didOpen", .{ .textDocument = .{
+            .uri = uri,
+            .languageId = languageId(editor.language),
+            .version = editor.version,
+            .text = text.items,
+        } });
+        editor.lsp.uri = uri;
+        editor.lsp.path = path_copy;
+        editor.lsp.server = @backingInt(kind);
+        editor.lsp.clearChanges(self.allocator);
+        editor.lsp.resync = false;
+        editor.lsp.saves_sent = editor.saves;
+        editor.lsp.tokens_wanted = true;
+    } else if (editor.lsp.resync or editor.lsp.changes.items.len > 0) {
+        try self.sendChanges(client, editor);
+        editor.lsp.tokens_wanted = true;
+    }
+    const document: DocumentId = .{ .uri = editor.lsp.uri.? };
+    if (editor.lsp.saves_sent != editor.saves) {
+        try client.notify("textDocument/didSave", .{ .textDocument = document });
+        editor.lsp.saves_sent = editor.saves;
+    }
+    if (editor.lsp.tokens_wanted and !editor.lsp.tokens_pending and client.token_categories != null) {
+        const uri = try self.allocator.dupe(u8, document.uri);
+        errdefer self.allocator.free(uri);
+        try client.request("textDocument/semanticTokens/full", .{ .textDocument = document }, .{
+            .semantic_tokens = .{ .uri = uri, .version = editor.version },
+        });
+        editor.lsp.tokens_pending = true;
+        editor.lsp.tokens_wanted = false;
+    }
+}
+
+fn sendChanges(self: *App, client: *LspClient, editor: *Editor) !void {
+    const document = .{ .uri = editor.lsp.uri.?, .version = editor.version };
+    if (editor.lsp.resync or client.sync != .incremental) {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.allocator);
+        try editor.appendText(&text);
+        const changes = [_]FullChange{.{ .text = text.items }};
+        try client.notify("textDocument/didChange", .{ .textDocument = document, .contentChanges = &changes });
+    } else {
+        const changes = try self.allocator.alloc(RangeChange, editor.lsp.changes.items.len);
+        defer self.allocator.free(changes);
+        const utf8 = client.encoding == .utf8;
+        for (editor.lsp.changes.items, changes) |change, *out| {
+            out.* = .{
+                .range = .{
+                    .start = .{ .line = change.start.line, .character = if (utf8) change.start.byte else change.start.utf16 },
+                    .end = .{ .line = change.end.line, .character = if (utf8) change.end.byte else change.end.utf16 },
+                },
+                .text = change.text,
+            };
+        }
+        try client.notify("textDocument/didChange", .{ .textDocument = document, .contentChanges = changes });
+    }
+    editor.lsp.clearChanges(self.allocator);
+    editor.lsp.resync = false;
+}
+
+/// Tells the server the file is no longer open and drops its highlighting.
+fn closeDocument(self: *App, editor: *Editor) void {
+    const uri = editor.lsp.uri orelse return;
+    const client = self.lsp_clients.getPtr(@fromBackingInt(@intCast(editor.lsp.server)));
+    if (client.state == .ready) client.notify("textDocument/didClose", .{ .textDocument = DocumentId{ .uri = uri } }) catch {};
+    editor.lsp.deinit(self.allocator);
+    editor.semantic_tokens.clearRetainingCapacity();
+}
+
+fn startServer(self: *App, kind: LspServer) !void {
+    const client = self.lsp_clients.getPtr(kind);
+    if (self.lsp_root == null) {
+        self.lsp_root = try std.Io.Dir.cwd().realPathFileAlloc(self.io, self.tree.root.path, self.allocator);
+    }
+    try client.start(self.lsp_root.?);
+    if (client.state == .failed) self.reportServerFailure(kind);
+}
+
+fn reportServerFailure(self: *App, kind: LspServer) void {
+    const client = self.lsp_clients.getPtr(kind);
+    self.output.print(.warning, "{s}: {s}; {s} files are not highlighted.", .{ client.command, client.failure, kind.languageName() });
+}
+
+fn languageId(language: syntax.Language) []const u8 {
+    return switch (language) {
+        .zig => "zig",
+        .c => "c",
+        .cpp => "cpp",
+        .plain => "plaintext",
+    };
+}
+
+fn pollLsp(self: *App) !void {
+    for (&self.lsp_clients.values, 0..) |*client, index| {
+        const kind: LspServer = @fromBackingInt(@intCast(index));
+        defer {
+            for (self.lsp_events.items) |event| event.deinit(self.allocator);
+            self.lsp_events.clearRetainingCapacity();
+        }
+        try client.poll(&self.lsp_events);
+        for (self.lsp_events.items) |event| switch (event) {
+            .ready => {},
+            .failed => {
+                self.reportServerFailure(kind);
+                for (self.editors.items) |editor| {
+                    if (editor.lsp.uri != null and editor.lsp.server == index) {
+                        editor.lsp.deinit(self.allocator);
+                        editor.semantic_tokens.clearRetainingCapacity();
+                    }
+                }
+            },
+            .semantic_tokens => |tokens| for (self.editors.items) |editor| {
+                const uri = editor.lsp.uri orelse continue;
+                if (editor.lsp.server != index or !std.mem.eql(u8, uri, tokens.uri)) continue;
+                editor.lsp.tokens_pending = false;
+                // Tokens for an older text are dropped and asked for again.
+                if (tokens.version == editor.version) {
+                    try editor.setSemanticTokens(tokens.data, client.encoding == .utf16, client.*, LspClient.tokenCategory);
+                } else {
+                    editor.lsp.tokens_wanted = true;
+                }
+                break;
+            },
+        };
+    }
+    try self.syncLsp();
+}
+
+// ---------------------------------------------------------------------------
 // Building
 // ---------------------------------------------------------------------------
 
@@ -1217,6 +1425,9 @@ pub fn pollBuild(self: *App) void {
     };
     self.pollFileSearch() catch |err| {
         self.output.print(.err, "File search: {s}", .{@errorName(err)});
+    };
+    self.pollLsp() catch |err| {
+        self.output.print(.err, "Language server: {s}", .{@errorName(err)});
     };
     self.build_menu.poll() catch |err| {
         self.output.print(.err, "Build steps: {s}", .{@errorName(err)});

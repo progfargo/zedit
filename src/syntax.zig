@@ -1,4 +1,6 @@
-//! Syntax highlighting for Zig, C and C++.
+//! A lexer for Zig, C and C++. The editor draws colors from the language
+//! server; this lexer tells where brackets, strings and comments are, for
+//! bracket matching and automatic brackets and quotes.
 //!
 //! The categories and word lists follow LiteIDE's Kate syntax definitions
 //! (liteeditor/kate/go.xml, c.xml, cpp.xml). LiteIDE has no Zig definition;

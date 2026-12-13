@@ -58,6 +58,7 @@ pub fn main(init: std.process.Init) !void {
     app.quick_open.finder.waker = .{ .context = &loop, .wake = wakeLoop };
     app.watcher.waker = .{ .context = &loop, .wake = wakeLoop };
     app.build_menu.lister.waker = .{ .context = &loop, .wake = wakeLoop };
+    for (&app.lsp_clients.values) |*client| client.waker = .{ .context = &loop, .wake = wakeLoop };
     app.search_panel.setClipboard(&app.clipboard);
     app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
     app.find.setClipboard(&app.clipboard);
@@ -124,6 +125,7 @@ test {
     _ = @import("Regex.zig");
     _ = @import("search.zig");
     _ = @import("BuildMenu.zig");
+    _ = @import("LspClient.zig");
     _ = @import("LineEdit.zig");
     _ = @import("FindPanel.zig");
     _ = @import("QuickOpen.zig");

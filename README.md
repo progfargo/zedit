@@ -22,6 +22,17 @@ zig build test         # runs the unit tests
 The only dependency, [libvaxis](https://github.com/rockorager/libvaxis), is
 downloaded by `zig build`.
 
+### Language servers
+
+Highlighting comes from language servers, looked up on `PATH`:
+
+- [ZLS](https://github.com/zigtools/zls) (`zls`) for Zig; its version must
+  match Zig's (ZLS 0.17 for Zig 0.17).
+- [clangd](https://clangd.llvm.org) (`clangd`) for C and C++.
+
+Install the ones for the languages you work in; without its server, a
+language is shown without colors.
+
 ## Keys
 
 | Key | Where | Action |
@@ -227,10 +238,15 @@ downloaded by `zig build`.
   step is `run`, including Ctrl+R. Arguments are split at spaces, double
   quotes group, and three double quotes in a row stand for one.
 - **Dialogs and message boxes** open in the middle of the screen.
-- **Syntax highlighting:** Zig, C and C++, with the categories and word lists
-  of the Kate definitions (keywords, types, builtins, numbers, strings
-  with escapes and format placeholders, comments with TODO/FIXME marks).
-  C block comments spanning lines are tracked incrementally.
+- **Syntax highlighting:** from the language server's semantic tokens. A
+  server starts, in the folder zedit was opened on, when the first file of
+  its language is opened; open files are kept in sync with it as they are
+  edited, saved and closed. Until new tokens arrive, the colors move along
+  with the edits. A server that is missing or exits is reported in the
+  output, and its files are shown without colors. What gets colored is what
+  the server reports: ZLS colors keywords, types, builtins, numbers,
+  strings and comments; clangd colors names (types, functions, macros) and
+  code disabled by the preprocessor.
 - **Colors:** truecolor, 16-color or none (`NO_COLOR`), chosen from what the
   terminal reports.
 - **Terminal keys:** keys with Ctrl+Shift+letter, Ctrl+Tab and Ctrl+H need a
@@ -276,6 +292,8 @@ downloaded by `zig build`.
   character). Zig files get the same rules as C and C++.
 - **Overwrite mode:** each key typed in overwrite mode is one undo step
   instead of two (the removed character and the typed one).
+- **Syntax highlighting:** colors come from language servers instead of
+  Kate syntax definitions, so a language has no colors without its server.
 - **Watching files:** paths are checked every half second rather than
   reported by the system, and the option to reload unmodified files without
   asking is not there.
@@ -287,9 +305,9 @@ downloaded by `zig build`.
 - [x] Multiple open files (tabs)
 - [x] Undo / redo
 - [x] Selection, copy, cut, paste
-- [x] Syntax highlighting (Zig, C, C++)
 - [x] Find and replace in the file
 - [x] Search in files
-- [ ] ZLS: diagnostics, completion, go to definition, outline
+- [x] Highlighting from language servers (ZLS, clangd)
+- [ ] Language servers: diagnostics, completion, go to definition, outline
 - [x] Refresh the file tree; detect files changed on disk
 - [x] Save As / new file
