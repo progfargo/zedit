@@ -181,6 +181,19 @@ pub fn handleKey(self: *FileTree, io: std.Io, key: Key) !Action {
     return .none;
 }
 
+/// Paths of the directories whose entries are loaded, the root first.
+pub fn loadedDirectories(self: *FileTree, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    try self.appendLoaded(&self.root, out);
+}
+
+fn appendLoaded(self: *FileTree, node: *Node, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (!node.loaded) return;
+    try out.append(self.allocator, node.path);
+    for (node.children.items) |*child| {
+        if (child.kind == .directory) try self.appendLoaded(child, out);
+    }
+}
+
 /// Reads the loaded directories again, keeping expanded directories open
 /// and the selection on the same path if it still exists. Directories that
 /// can no longer be read are left empty.

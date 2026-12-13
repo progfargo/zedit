@@ -26,6 +26,7 @@ const FileSearch = @import("FileSearch.zig");
 const SearchPanel = @import("SearchPanel.zig");
 const Regex = @import("Regex.zig");
 const PathPrompt = @import("PathPrompt.zig");
+const FileWatcher = @import("FileWatcher.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -79,6 +80,13 @@ path_purpose: PathPurpose = .new_file,
 /// Save As: the editor to save, and what to do once it is saved.
 path_editor: ?*Editor = null,
 path_then: Then = .none,
+watcher: FileWatcher,
+/// Open files changed on disk, waiting to be checked
+/// (FileManager::m_changedFiles); owned.
+disk_changes: std.ArrayList([]u8) = .empty,
+/// "Yes to All" given while going through `disk_changes`.
+reload_all: bool = false,
+close_all: bool = false,
 /// LiteIDE's navigation history (Alt+Left / Alt+Right).
 history: std.ArrayList(Location) = .empty,
 history_position: usize = 0,
@@ -101,6 +109,12 @@ const Prompt = union(enum) {
     /// "<path> already exists. Do you want to replace it?" for the path in
     /// `path_prompt`.
     replace,
+    /// FileManager::checkForReload: "This file has been modified on the
+    /// drive. Do you want to reload the file from disk?"
+    disk_modified: *Editor,
+    /// "This file has been deleted from the drive. Do you want to close the
+    /// editor?"
+    disk_deleted: *Editor,
 };
 
 const PathPurpose = enum { new_file, save_as };
@@ -153,6 +167,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .file_search = FileSearch.init(allocator, io),
         .search_panel = search_panel,
         .path_prompt = PathPrompt.init(allocator),
+        .watcher = FileWatcher.init(allocator, io),
     };
     try app.editors.append(allocator, editor);
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
@@ -174,6 +189,9 @@ pub fn deinit(self: *App) void {
     self.file_search.deinit();
     self.search_panel.deinit();
     self.path_prompt.deinit();
+    self.watcher.deinit();
+    for (self.disk_changes.items) |path| self.allocator.free(path);
+    self.disk_changes.deinit(self.allocator);
     for (self.history.items) |location| self.allocator.free(location.path);
     self.history.deinit(self.allocator);
     self.search_files.deinit(self.allocator);
@@ -188,6 +206,7 @@ pub fn shutdown(self: *App) void {
     self.runner.shutdown();
     self.file_search.stop();
     self.quick_open.finder.stop();
+    self.watcher.stop();
 }
 
 /// Settings every editor gets, including ones opened later.
@@ -206,6 +225,19 @@ pub fn handleKey(self: *App, key: Key) void {
         self.output.print(.err, "Error: {s}", .{@errorName(err)});
     };
     self.trackNavigation();
+    self.afterEvent();
+}
+
+/// Keeps the watched paths in step with the open files and the tree, and
+/// goes on with changed files once no question is open. main.zig calls it
+/// once at start.
+pub fn afterEvent(self: *App) void {
+    self.syncWatches() catch |err| {
+        self.output.print(.err, "Watching files failed: {s}", .{@errorName(err)});
+    };
+    self.checkDiskChanges() catch |err| {
+        self.output.print(.err, "Error: {s}", .{@errorName(err)});
+    };
 }
 
 pub fn handlePaste(self: *App, text: []const u8) void {
@@ -240,6 +272,7 @@ pub fn handlePaste(self: *App, text: []const u8) void {
         self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
     };
     self.trackNavigation();
+    self.afterEvent();
 }
 
 fn dispatchKey(self: *App, key: Key) !void {
@@ -704,7 +737,144 @@ fn answerPrompt(self: *App, key: Key) !void {
     switch (self.prompt.?) {
         .save_changes => |question| try self.answerSaveChanges(key, question.editor, question.reason),
         .replace => try self.answerReplace(key),
+        .disk_modified => |editor| try self.answerDiskModified(key, editor),
+        .disk_deleted => |editor| try self.answerDiskDeleted(key, editor),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Files changed outside zedit (LiteIDE FileManager)
+// ---------------------------------------------------------------------------
+
+/// Watches the open files and the tree's loaded folders.
+fn syncWatches(self: *App) !void {
+    var files: std.ArrayList([]const u8) = .empty;
+    defer files.deinit(self.allocator);
+    for (self.editors.items) |editor| {
+        if (editor.path) |path| try files.append(self.allocator, path);
+    }
+    var directories: std.ArrayList([]const u8) = .empty;
+    defer directories.deinit(self.allocator);
+    try self.tree.loadedDirectories(&directories);
+    if (self.watcher.watching(.file, files.items) and self.watcher.watching(.directory, directories.items)) return;
+    try self.watcher.setWatches(files.items, directories.items);
+    try self.watcher.start();
+}
+
+fn pollWatcher(self: *App) !void {
+    var files: std.ArrayList([]u8) = .empty;
+    defer {
+        for (files.items) |path| self.allocator.free(path);
+        files.deinit(self.allocator);
+    }
+    var directories: std.ArrayList([]u8) = .empty;
+    defer {
+        for (directories.items) |path| self.allocator.free(path);
+        directories.deinit(self.allocator);
+    }
+    try self.watcher.takeChanges(&files, &directories);
+    // The folder view follows the file system.
+    if (directories.items.len > 0) self.refreshTree();
+    // FileManager::fileChanged
+    for (files.items) |*path| {
+        const known = for (self.disk_changes.items) |queued| {
+            if (std.mem.eql(u8, queued, path.*)) break true;
+        } else false;
+        if (known) continue;
+        try self.disk_changes.append(self.allocator, path.*);
+        path.* = &.{};
+    }
+}
+
+fn editorWithPath(self: *App, path: []const u8) ?*Editor {
+    for (self.editors.items) |editor| {
+        if (editor.path) |open_path| if (std.mem.eql(u8, open_path, path)) return editor;
+    }
+    return null;
+}
+
+/// FileManager::checkForReload, one file at a time: each question waits
+/// for its answer, and the next file is checked afterwards.
+fn checkDiskChanges(self: *App) !void {
+    while (self.prompt == null and !self.path_prompt.visible) {
+        if (self.disk_changes.items.len == 0) {
+            self.reload_all = false;
+            self.close_all = false;
+            return;
+        }
+        const path = self.disk_changes.orderedRemove(0);
+        defer self.allocator.free(path);
+        const editor = self.editorWithPath(path) orelse continue;
+        const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                if (self.close_all) {
+                    try self.closeDeletedEditor(editor);
+                } else {
+                    self.setCurrent(std.mem.indexOfScalar(*Editor, self.editors.items, editor).?);
+                    self.prompt = .{ .disk_deleted = editor };
+                }
+                continue;
+            },
+            else => continue,
+        };
+        const disk = editor.disk orelse continue;
+        // Compared with the last loaded or saved file, not the buffer.
+        if (stat.size == disk.size) {
+            if (Editor.hashFile(self.io, path)) |hash| {
+                if (hash == disk.hash) {
+                    editor.disk.?.mtime = stat.mtime.nanoseconds;
+                    continue;
+                }
+            } else |_| {}
+        }
+        if (stat.mtime.nanoseconds <= disk.mtime) continue;
+        if (self.reload_all) {
+            self.reloadEditor(editor);
+        } else {
+            self.setCurrent(std.mem.indexOfScalar(*Editor, self.editors.items, editor).?);
+            self.prompt = .{ .disk_modified = editor };
+        }
+    }
+}
+
+fn reloadEditor(self: *App, editor: *Editor) void {
+    editor.reload(self.io) catch |err| {
+        self.output.print(.err, "Reloading {s} failed: {s}", .{ editor.displayName(), @errorName(err) });
+        return;
+    };
+    self.output.print(.info, "Reloaded {s}", .{editor.displayName()});
+}
+
+/// EditorManager::closeEditor, which asks about unsaved changes first.
+fn closeDeletedEditor(self: *App, editor: *Editor) !void {
+    const index = std.mem.indexOfScalar(*Editor, self.editors.items, editor) orelse return;
+    try self.closeEditor(index);
+}
+
+const DiskAnswer = enum { yes, yes_to_all, no };
+
+/// Yes, Yes to All and No; Enter is the question's default button.
+fn diskAnswer(key: Key, default: DiskAnswer) ?DiskAnswer {
+    if (key.matches('y', .{})) return .yes;
+    if (key.matches('a', .{})) return .yes_to_all;
+    if (key.matchesAny(&.{ 'n', Key.escape }, .{})) return .no;
+    if (key.codepoint == Key.enter or key.codepoint == Key.kp_enter) return default;
+    return null;
+}
+
+fn answerDiskModified(self: *App, key: Key, editor: *Editor) !void {
+    const answer = diskAnswer(key, .yes_to_all) orelse return;
+    self.prompt = null;
+    if (std.mem.indexOfScalar(*Editor, self.editors.items, editor) == null) return;
+    if (answer == .yes_to_all) self.reload_all = true;
+    if (answer != .no) self.reloadEditor(editor);
+}
+
+fn answerDiskDeleted(self: *App, key: Key, editor: *Editor) !void {
+    const answer = diskAnswer(key, .no) orelse return;
+    self.prompt = null;
+    if (answer == .yes_to_all) self.close_all = true;
+    if (answer != .no) try self.closeDeletedEditor(editor);
 }
 
 fn answerSaveChanges(self: *App, key: Key, editor: *Editor, reason: Then) !void {
@@ -992,6 +1162,10 @@ pub fn pollBuild(self: *App) void {
     self.quick_open.poll() catch |err| {
         self.output.print(.err, "Quick Open: {s}", .{@errorName(err)});
     };
+    self.pollWatcher() catch |err| {
+        self.output.print(.err, "Watching files failed: {s}", .{@errorName(err)});
+    };
+    self.afterEvent();
 }
 
 fn pollBuildOrFail(self: *App) !void {
@@ -1159,7 +1333,7 @@ fn drawTabs(self: *App, row: vaxis.Window, arena: Allocator) !void {
 }
 
 fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) !void {
-    var lines: [2][]const u8 = undefined;
+    var lines: [3][]const u8 = undefined;
     var line_count: usize = 1;
     var buttons: []const u8 = undefined;
     switch (prompt) {
@@ -1172,6 +1346,18 @@ fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) 
             lines[1] = "Do you want to replace it?";
             line_count = 2;
             buttons = if (self.path_purpose == .new_file) "[Y]es   [N]o   [A]bort" else "[Y]es   [N]o";
+        },
+        .disk_modified, .disk_deleted => |editor| {
+            lines[0] = editor.displayName();
+            if (prompt == .disk_modified) {
+                lines[1] = "This file has been modified on the drive.";
+                lines[2] = "Do you want to reload the file from disk?";
+            } else {
+                lines[1] = "This file has been deleted from the drive.";
+                lines[2] = "Do you want to close the editor?";
+            }
+            line_count = 3;
+            buttons = "[Y]es   Yes to [A]ll   [N]o";
         },
     }
     var text_width: usize = buttons.len;

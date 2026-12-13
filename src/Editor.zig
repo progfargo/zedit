@@ -83,6 +83,9 @@ view_height: usize = 1,
 /// the cursor; any other key brings the cursor back into view.
 follow_cursor: bool = true,
 
+/// The file as it was last loaded or saved (FileManager's file state).
+disk: ?DiskState = null,
+
 /// LiteEditorWidgetBase's navigation state; see `takeNavigationState`.
 nav_interesting: bool = false,
 nav_last_line: ?usize = null,
@@ -152,6 +155,100 @@ pub fn open(self: *Editor, io: std.Io, path: []const u8) !void {
     self.nav_interesting = false;
     self.nav_last_line = null;
     self.nav_seen = null;
+    self.disk = if (file.stat(io)) |stat| .{
+        .mtime = stat.mtime.nanoseconds,
+        .size = stat.size,
+        .hash = hashRope(self.rope),
+    } else |_| null;
+}
+
+/// FileManager::updateFileState: modification time, size and a hash of
+/// the contents, to tell a real change on disk from a save.
+pub const DiskState = struct {
+    mtime: i96,
+    size: u64,
+    hash: u64,
+};
+
+pub fn hashRope(rope: Rope) u64 {
+    var buffer: [4096]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(std.hash.Wyhash) = .initHasher(.init(0), &buffer);
+    // The hashing writer cannot fail.
+    rope.writeTo(&hashing.writer) catch unreachable;
+    hashing.writer.flush() catch unreachable;
+    return hashing.hasher.final();
+}
+
+/// The hash `hashRope` gives for the file's contents.
+pub fn hashFile(io: std.Io, path: []const u8) !u64 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var read_buffer: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &read_buffer);
+    var hasher: std.hash.Wyhash = .init(0);
+    while (true) {
+        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return reader.err.?,
+        };
+        hasher.update(chunk);
+        reader.interface.toss(chunk.len);
+    }
+    return hasher.final();
+}
+
+fn recordDiskState(self: *Editor, io: std.Io) void {
+    const path = self.path orelse return;
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch {
+        self.disk = null;
+        return;
+    };
+    self.disk = .{ .mtime = stat.mtime.nanoseconds, .size = stat.size, .hash = hashRope(self.rope) };
+}
+
+/// LiteEditor::reload: the file's new contents replace the old as one undo
+/// step (only the part that differs is edited), the cursor and scroll
+/// position come back, and the text counts as unmodified.
+pub fn reload(self: *Editor, io: std.Io) !void {
+    const path = self.path orelse return error.NoFileName;
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var read_buffer: [64 * 1024]u8 = undefined;
+    var reader = file.reader(io, &read_buffer);
+    var new_text: std.ArrayList(u8) = .empty;
+    defer new_text.deinit(self.allocator);
+    reader.interface.appendRemainingUnlimited(self.allocator, &new_text) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        else => |e| return e,
+    };
+    var old_text: std.ArrayList(u8) = .empty;
+    defer old_text.deinit(self.allocator);
+    try self.rope.appendRange(self.allocator, 0, self.rope.len(), &old_text);
+
+    const old = old_text.items;
+    const new = new_text.items;
+    var prefix: usize = 0;
+    const shorter = @min(old.len, new.len);
+    while (prefix < shorter and old[prefix] == new[prefix]) prefix += 1;
+    var suffix: usize = 0;
+    while (suffix < shorter - prefix and old[old.len - 1 - suffix] == new[new.len - 1 - suffix]) suffix += 1;
+
+    const state = self.viewState();
+    if (prefix != old.len or prefix != new.len) {
+        self.anchor = null;
+        self.beginAction();
+        errdefer self.endAction() catch {};
+        try self.deleteRange(prefix, old.len - suffix);
+        try self.insertAt(prefix, new[prefix .. new.len - suffix]);
+        self.setCursor(@min(self.cursorOffset(), self.rope.len()));
+        try self.endAction();
+        self.line_ending = detectLineEnding(self.rope);
+        self.line_states.clearRetainingCapacity();
+    }
+    self.undo.markSaved();
+    self.modified = false;
+    try self.restoreViewState(state);
+    self.recordDiskState(io);
 }
 
 pub fn save(self: *Editor, io: std.Io) !void {
@@ -159,6 +256,7 @@ pub fn save(self: *Editor, io: std.Io) !void {
     try file_save.save(io, self.allocator, path, self.rope);
     self.undo.markSaved();
     self.modified = false;
+    self.recordDiskState(io);
 }
 
 /// Writes the text to `path` and makes it the editor's file; the language
@@ -173,6 +271,7 @@ pub fn saveAs(self: *Editor, io: std.Io, path: []const u8) !void {
     self.line_states.clearRetainingCapacity();
     self.undo.markSaved();
     self.modified = false;
+    self.recordDiskState(io);
 }
 
 pub fn displayName(self: Editor) []const u8 {
@@ -2521,4 +2620,34 @@ test "navigation state follows LiteEditorWidgetBase::slotCursorPositionChanged" 
     try testing.expectEqual(null, editor.takeNavigationState());
     try editor.goTo(1, 0);
     try testing.expectEqual(5, editor.takeNavigationState().?.row);
+}
+
+test "reload applies the file's changes as one undo step and keeps the view" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "one\ntwo\nthree\nfour\n" });
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}/a.zig", .{tmp.sub_path});
+    defer testing.allocator.free(path);
+
+    var editor = try Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.open(io, path);
+    const loaded = editor.disk.?;
+    try testing.expectEqual(hashRope(editor.rope), loaded.hash);
+    try testing.expectEqual(loaded.hash, try hashFile(io, path));
+    try editor.goTo(2, 3);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "one\n2\nthree!\nfour\n" });
+    try editor.reload(io);
+    try expectText(&editor, "one\n2\nthree!\nfour\n");
+    try testing.expect(!editor.modified);
+    try testing.expectEqual(2, editor.row);
+    try testing.expectEqual(3, editor.col);
+    try testing.expectEqual(try hashFile(io, path), editor.disk.?.hash);
+
+    // Undo brings the old text back in one step; it differs from the file.
+    try editor.undoRedo(.undo);
+    try expectText(&editor, "one\ntwo\nthree\nfour\n");
+    try testing.expect(editor.modified);
 }

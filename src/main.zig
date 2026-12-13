@@ -56,12 +56,14 @@ pub fn main(init: std.process.Init) !void {
     app.runner.waker = .{ .context = &loop, .wake = wakeLoop };
     app.file_search.waker = .{ .context = &loop, .wake = wakeLoop };
     app.quick_open.finder.waker = .{ .context = &loop, .wake = wakeLoop };
+    app.watcher.waker = .{ .context = &loop, .wake = wakeLoop };
     app.search_panel.setClipboard(&app.clipboard);
     app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
     app.find.setClipboard(&app.clipboard);
     app.quick_open.setClipboard(&app.clipboard);
     app.path_prompt.setClipboard(&app.clipboard);
     defer app.shutdown();
+    app.afterEvent();
 
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
@@ -127,4 +129,5 @@ test {
     _ = @import("FileTree.zig");
     _ = @import("PathPrompt.zig");
     _ = @import("FileFinder.zig");
+    _ = @import("FileWatcher.zig");
 }

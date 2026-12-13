@@ -124,8 +124,18 @@ downloaded by `zig build`.
   files in read-only directories are overwritten in place instead. Ctrl+S on
   an unmodified file does nothing.
 - **File tree:** shows hidden files; symlinks to folders behave as folders;
-  names are escaped before they reach the terminal. It is read again after
-  zedit creates a file.
+  names are escaped before they reach the terminal. Opened folders are
+  watched, so files created, deleted or renamed by other programs show up;
+  expanded folders and the selection are kept.
+- **Files changed on disk:** open files are watched. When another program
+  changes one, zedit asks "This file has been modified on the drive. Do you
+  want to reload the file from disk?" with Yes, Yes to All (also Enter) and
+  No; a change that leaves the contents as zedit last loaded or saved them
+  (such as zedit's own save) is not asked about. Reloading edits only what
+  differs, as one undo step, and keeps the cursor and scroll position. When
+  an open file is deleted, zedit asks "Do you want to close the editor?" with
+  Yes, Yes to All and No (also Enter); closing a file with unsaved changes
+  still asks about saving them.
 - **Layout:** the file tree takes the full height on the left; the find panel
   (while open) and the output panel sit under the editor.
 - **Tabs:** opening a file that is already open switches to its tab; other
@@ -229,6 +239,9 @@ downloaded by `zig build`.
   not there.
 - **Navigation history:** code folding state is not kept (zedit has no
   folding).
+- **Watching files:** paths are checked every half second rather than
+  reported by the system, and the option to reload unmodified files without
+  asking is not there.
 
 ## Roadmap
 
@@ -241,5 +254,5 @@ downloaded by `zig build`.
 - [x] Find and replace in the file
 - [x] Search in files
 - [ ] ZLS: diagnostics, completion, go to definition, outline
-- [ ] Refresh the file tree; detect files changed on disk
+- [x] Refresh the file tree; detect files changed on disk
 - [x] Save As / new file
