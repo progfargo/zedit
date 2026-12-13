@@ -30,6 +30,7 @@ const FileWatcher = @import("FileWatcher.zig");
 const BuildMenu = @import("BuildMenu.zig");
 const LspClient = @import("LspClient.zig");
 const Completion = @import("Completion.zig");
+const MenuBar = @import("MenuBar.zig");
 const syntax = @import("syntax.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
@@ -108,8 +109,18 @@ queued_command: ?BuildCommand = null,
 build_step: std.ArrayList(u8) = .empty,
 /// The language servers, started when a file of their language is open.
 lsp_clients: std.EnumArray(LspServer, LspClient),
-/// The tree root as an absolute path, for the servers; owned.
-lsp_root: ?[:0]u8 = null,
+/// Where Open File and Open Folder start (FileManager's m_initPath): the
+/// home folder, then the folder of the file opened last or the parent of
+/// the folder opened last; owned.
+init_path: ?[]u8 = null,
+menu_bar: MenuBar = .{},
+/// The files Close All Files has yet to close; they are the first tabs.
+close_all_remaining: usize = 0,
+/// The tab Save All Files goes on with after a Save As.
+save_all_next: usize = 0,
+/// The folder the running build command runs in, which compiler paths in
+/// its output are relative to; owned.
+build_dir: ?[]u8 = null,
 lsp_events: std.ArrayList(LspClient.Event) = .empty,
 /// The code completion popup and the request behind it.
 completion: Completion,
@@ -184,9 +195,11 @@ const Prompt = union(enum) {
     /// "This file has been deleted from the drive. Do you want to close the
     /// editor?"
     disk_deleted: *Editor,
+    /// Help > About.
+    about,
 };
 
-const PathPurpose = enum { new_file, save_as };
+const PathPurpose = enum { new_file, save_as, open_file, open_folder };
 
 /// EditorManager's EditLocation.
 const Location = struct {
@@ -195,7 +208,7 @@ const Location = struct {
 };
 
 /// What a save started by closing or quitting continues with.
-const Then = enum { none, close, quit };
+const Then = enum { none, close, close_all, save_all, quit };
 
 pub const Focus = enum {
     tree,
@@ -213,8 +226,8 @@ fn nextFocus(self: App) Focus {
     };
 }
 
-pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
-    var tree = try FileTree.init(allocator, io, root_path);
+pub fn init(allocator: Allocator, io: std.Io) !App {
+    var tree = FileTree.init(allocator);
     errdefer tree.deinit();
     const editor = try allocator.create(Editor);
     errdefer allocator.destroy(editor);
@@ -245,7 +258,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .completion = Completion.init(allocator),
     };
     try app.editors.append(allocator, editor);
-    app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
+    app.output.print(.info, "F10 opens the menus. File > Open Folder adds a folder; Ctrl+O opens a file.", .{});
     return app;
 }
 
@@ -278,7 +291,8 @@ pub fn deinit(self: *App) void {
     for (&self.lsp_clients.values) |*client| client.deinit();
     for (self.lsp_events.items) |event| event.deinit(self.allocator);
     self.lsp_events.deinit(self.allocator);
-    if (self.lsp_root) |root| self.allocator.free(root);
+    if (self.init_path) |path| self.allocator.free(path);
+    if (self.build_dir) |dir| self.allocator.free(dir);
     self.completion.deinit();
     self.* = undefined;
 }
@@ -322,7 +336,7 @@ pub fn afterEvent(self: *App) void {
     if (self.completion.visible) {
         const anchor = self.completion_items_anchor;
         if (self.focus != .editor or anchor == null or anchor.?.editor != self.editor or self.prompt != null or
-            self.path_prompt.visible or self.quick_open.visible or self.build_menu.visible)
+            self.path_prompt.visible or self.quick_open.visible or self.build_menu.visible or self.menu_bar.active())
         {
             self.completion.hide();
         }
@@ -425,6 +439,26 @@ fn dispatchKey(self: *App, key: Key) !void {
         }
         return;
     }
+    if (self.menu_bar.active()) {
+        self.updateMenuState();
+        switch (self.menu_bar.handleKey(key)) {
+            .none, .close => {},
+            .run => |command| try self.runCommand(command),
+        }
+        return;
+    }
+    // F10 selects the menu bar (Turbo C, Qt); Alt and a title's letter
+    // opens that menu unless the focused panel uses the key.
+    if (key.matches(Key.f10, .{})) {
+        self.updateMenuState();
+        self.menu_bar.activate();
+        return;
+    }
+    if (MenuBar.menuForAltKey(key)) |index| if (!self.panelUsesAltKey(key)) {
+        self.updateMenuState();
+        self.menu_bar.open(index);
+        return;
+    };
     // The completion popup takes its keys first (CodeCompleter's event
     // filter), Ctrl+N and Ctrl+P included.
     if (self.completion.visible and self.focus == .editor) {
@@ -442,6 +476,8 @@ fn dispatchKey(self: *App, key: Key) !void {
     if (key.matches('s', .{ .ctrl = true, .shift = true })) return self.showSaveAs(self.editor, .none);
     if (key.matches('s', .{ .ctrl = true })) return self.save();
     if (key.matches('n', .{ .ctrl = true })) return self.showNewFile();
+    // LiteIDE: OpenFile (QKeySequence::Open).
+    if (key.matches('o', .{ .ctrl = true })) return self.showOpenFile();
     // LiteIDE: CloseFile "Ctrl+W", GotoNextTab "Ctrl+Tab", GotoPreviusTab
     // "Ctrl+Shift+Tab". Legacy terminals cannot send Ctrl+Tab; Alt+. and
     // Alt+, do the same.
@@ -457,16 +493,10 @@ fn dispatchKey(self: *App, key: Key) !void {
     if (key.matches('r', .{ .ctrl = true }) or key.matches(Key.f7, .{ .ctrl = true })) return self.startBuild(.run);
     if (key.matches('t', .{ .ctrl = true })) return self.startBuild(.@"test");
     if (key.matches(Key.f8, .{})) return self.stopBuild();
-    // LiteIDE's Build menu and Build Configuration have no default key.
-    if (key.matches('b', .{ .alt = true })) return self.build_menu.show(self.tree.root.path);
     if (key.matches(Key.f4, .{})) return self.jumpToProblem(true);
     if (key.matches(Key.f4, .{ .shift = true })) return self.jumpToProblem(false);
     // LiteIDE View > Hide SideBar.
-    if (key.matches('0', .{ .alt = true })) {
-        self.tree_visible = !self.tree_visible;
-        if (!self.tree_visible and self.focus == .tree) self.focus = .editor;
-        return;
-    }
+    if (key.matches('0', .{ .alt = true })) return self.toggleSideBar();
     if (key.matches(Key.f6, .{})) {
         self.focus = self.nextFocus();
         return;
@@ -527,6 +557,166 @@ fn dispatchKey(self: *App, key: Key) !void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+
+fn panelUsesAltKey(self: *App, key: Key) bool {
+    if (key.codepoint > 0x7f) return false;
+    const letter = std.ascii.toLower(@intCast(key.codepoint));
+    return switch (self.focus) {
+        .find => std.mem.indexOfScalar(u8, FindPanel.alt_keys, letter) != null,
+        .output => self.bottom == .search and std.mem.indexOfScalar(u8, SearchPanel.alt_keys, letter) != null,
+        else => false,
+    };
+}
+
+/// Which items are disabled and checked, as LiteIDE updates its actions.
+fn updateMenuState(self: *App) void {
+    var disabled: std.EnumSet(MenuBar.Command) = .empty;
+    var checked: std.EnumSet(MenuBar.Command) = .empty;
+    if (!self.editor.undo.canUndo()) disabled.insert(.undo);
+    if (!self.editor.undo.canRedo()) disabled.insert(.redo);
+    // EditorManager::updateNavigatorActions.
+    if (self.history_position == 0) disabled.insert(.navigate_backward);
+    if (self.history_position + 1 >= self.history.items.len) disabled.insert(.navigate_forward);
+    if (self.tree.roots.items.len == 0) {
+        disabled.insert(.close_folder);
+        disabled.insert(.close_all_folders);
+    }
+    // LiteBuild has no build for an editor without a file.
+    if (self.editor.path == null) {
+        disabled.insert(.build_configuration);
+        disabled.insert(.build);
+        disabled.insert(.build_and_run);
+        disabled.insert(.@"test");
+    }
+    if (!self.runner.running) disabled.insert(.stop_action);
+    if (!self.tree_visible) checked.insert(.hide_sidebar);
+    checked.insert(if (self.bottom == .output) .build_output else .search_result);
+    self.menu_bar.disabled = disabled;
+    self.menu_bar.checked = checked;
+}
+
+/// Runs a menu item; editing items act on the editor as their keys do.
+fn runCommand(self: *App, command: MenuBar.Command) !void {
+    const ctrl: Key.Modifiers = .{ .ctrl = true };
+    const ctrl_shift: Key.Modifiers = .{ .ctrl = true, .shift = true };
+    const ctrl_alt: Key.Modifiers = .{ .ctrl = true, .alt = true };
+    switch (command) {
+        .new_file => try self.showNewFile(),
+        .open_file => try self.showOpenFile(),
+        .open_folder => try self.showOpenFolder(),
+        .save => try self.save(),
+        .save_as => try self.showSaveAs(self.editor, .none),
+        .save_all => {
+            self.save_all_next = 0;
+            try self.continueSaveAll();
+        },
+        .close_file => try self.closeEditor(self.current),
+        .close_all_files => {
+            self.close_all_remaining = self.editors.items.len;
+            try self.continueCloseAll();
+        },
+        .close_folder => if (self.tree.selectedFolder()) |index| try self.closeFolder(index),
+        .close_all_folders => self.closeAllFolders(),
+        .exit => self.requestQuit(),
+
+        .undo => try self.editorKey('z', ctrl),
+        .redo => try self.editorKey('y', ctrl),
+        .cut => try self.editorKey('x', ctrl),
+        .copy => try self.editorKey('c', ctrl),
+        .paste => try self.editorKey('v', ctrl),
+        .select_all => try self.editorKey('a', ctrl),
+        .duplicate => try self.editorKey('d', ctrl_shift),
+        .copy_line => try self.editorKey(Key.insert, ctrl),
+        .delete_line => try self.editorKey('k', ctrl_shift),
+        .cut_line => try self.editorKey(Key.delete, .{ .shift = true }),
+        .move_line_up => try self.editorKey(Key.up, ctrl_shift),
+        .move_line_down => try self.editorKey(Key.down, ctrl_shift),
+        .copy_line_up => try self.editorKey(Key.up, ctrl_alt),
+        .copy_line_down => try self.editorKey(Key.down, ctrl_alt),
+        .join_lines => try self.editorKey('j', ctrl),
+        .insert_line_before => try self.editorKey(Key.enter, ctrl_shift),
+        .insert_line_after => try self.editorKey(Key.enter, ctrl),
+        .go_to_line => try self.showQuickOpen(.lines),
+        .go_to_matching_brace => try self.editorKey('e', ctrl),
+        .code_complete => {
+            self.focus = .editor;
+            try self.completeAtCursor(true);
+        },
+        .toggle_comment => try self.editorKey('/', ctrl),
+
+        .find => try self.showFind(false),
+        .find_next => try self.findNext(false),
+        .find_previous => try self.findNext(true),
+        .replace => try self.showFind(true),
+        .file_search => try self.showFileSearch(),
+
+        .hide_sidebar => self.toggleSideBar(),
+        .build_output => self.showBottom(.output),
+        .search_result => self.showBottom(.search),
+        .navigate_backward => try self.goBack(),
+        .navigate_forward => try self.goForward(),
+
+        .quick_open_file => try self.showQuickOpen(.files),
+
+        .build_configuration => try self.showBuildMenu(),
+        .stop_action => try self.stopBuild(),
+        .clear_output => self.output.clear(),
+        .build => try self.startBuild(.build),
+        .build_and_run => try self.startBuild(.run),
+        .@"test" => try self.startBuild(.@"test"),
+
+        .about => self.prompt = .about,
+    }
+}
+
+fn editorKey(self: *App, codepoint: u21, mods: Key.Modifiers) !void {
+    self.focus = .editor;
+    try self.editor.handleKey(.{ .codepoint = codepoint, .mods = mods });
+}
+
+/// View > Hide SideBar.
+fn toggleSideBar(self: *App) void {
+    self.tree_visible = !self.tree_visible;
+    if (!self.tree_visible and self.focus == .tree) self.focus = .editor;
+}
+
+/// EditorManager::closeAllEditors: closes the tabs from the first, asking
+/// about unsaved changes; Cancel stops.
+fn continueCloseAll(self: *App) !void {
+    while (self.close_all_remaining > 0) {
+        const editor = self.editors.items[0];
+        if (editor.modified) {
+            self.setCurrent(0);
+            self.focus = .editor;
+            self.prompt = .{ .save_changes = .{ .editor = editor, .reason = .close_all } };
+            return;
+        }
+        self.close_all_remaining -= 1;
+        try self.removeEditor(0);
+    }
+}
+
+/// EditorManager::saveAllEditors; an untitled file is asked a name for.
+fn continueSaveAll(self: *App) !void {
+    while (self.save_all_next < self.editors.items.len) : (self.save_all_next += 1) {
+        const editor = self.editors.items[self.save_all_next];
+        if (!editor.modified) continue;
+        if (editor.path == null) {
+            self.setCurrent(self.save_all_next);
+            self.focus = .editor;
+            return self.showSaveAs(editor, .save_all);
+        }
+        editor.save(self.io) catch |err| {
+            self.output.print(.err, "Saving {s} failed: {s}", .{ editor.displayName(), @errorName(err) });
+            continue;
+        };
+        self.output.print(.success, "Saved {s}", .{editor.displayName()});
+    }
+}
+
 fn showQuickOpen(self: *App, filter: QuickOpen.Filter) !void {
     var open_paths: std.ArrayList([]const u8) = .empty;
     defer open_paths.deinit(self.allocator);
@@ -538,7 +728,7 @@ fn showQuickOpen(self: *App, filter: QuickOpen.Filter) !void {
     var folders: std.ArrayList([]const u8) = .empty;
     defer folders.deinit(self.allocator);
     if (self.editorDir()) |dir| try folders.append(self.allocator, dir);
-    try folders.append(self.allocator, self.tree.root.path);
+    try self.tree.folderPaths(&folders);
     try self.quick_open.show(filter, .{
         .line_count = self.editor.lineCount(),
         .open_paths = open_paths.items,
@@ -875,6 +1065,10 @@ fn answerPrompt(self: *App, key: Key) !void {
         .replace => try self.answerReplace(key),
         .disk_modified => |editor| try self.answerDiskModified(key, editor),
         .disk_deleted => |editor| try self.answerDiskDeleted(key, editor),
+        // A message box with OK.
+        .about => if (key.matchesAny(&.{ Key.enter, Key.kp_enter, Key.escape, Key.space, 'o' }, .{})) {
+            self.prompt = null;
+        },
     }
 }
 
@@ -1049,6 +1243,15 @@ fn continueAfterSave(self: *App, editor: *Editor, then: Then) !void {
     switch (then) {
         .none => {},
         .close => try self.removeEditor(index),
+        .close_all => {
+            self.close_all_remaining -= 1;
+            try self.removeEditor(index);
+            try self.continueCloseAll();
+        },
+        .save_all => {
+            self.save_all_next = index + 1;
+            try self.continueSaveAll();
+        },
         .quit => {
             self.quit_next = index + 1;
             self.continueQuit();
@@ -1073,9 +1276,10 @@ fn answerReplace(self: *App, key: Key) !void {
 // ---------------------------------------------------------------------------
 
 /// The folder new files start in: the open file's (FileManager::newFile),
-/// or else the tree's folder where LiteIDE uses the home folder.
+/// or else the first open folder, or else the home folder.
 fn newFileFolder(self: *App, arena: Allocator) ![]const u8 {
-    const folder = self.editorDir() orelse self.tree.root.path;
+    const folder = self.editorDir() orelse if (self.tree.roots.items.len > 0) self.tree.roots.items[0].path else self.home_dir;
+    if (folder.len == 0) return "";
     if (std.mem.eql(u8, folder, ".")) return "";
     return std.fmt.allocPrint(arena, "{s}{s}", .{ folder, if (std.mem.endsWith(u8, folder, "/")) "" else "/" });
 }
@@ -1107,8 +1311,99 @@ fn cancelPath(self: *App) void {
     self.path_then = .none;
 }
 
+/// The folder Open File and Open Folder start in, with a separator.
+fn initPath(self: *App) ![]const u8 {
+    const start = self.init_path orelse self.home_dir;
+    if (start.len == 0) return "";
+    return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ start, if (std.mem.endsWith(u8, start, "/")) "" else "/" });
+}
+
+fn setInitPath(self: *App, folder: []const u8) !void {
+    const copy = try self.allocator.dupe(u8, folder);
+    if (self.init_path) |old| self.allocator.free(old);
+    self.init_path = copy;
+}
+
+/// FileManager::openFiles, with a path popup for the file dialog.
+fn showOpenFile(self: *App) !void {
+    const initial = try self.initPath();
+    defer if (initial.len > 0) self.allocator.free(initial);
+    self.path_purpose = .open_file;
+    self.path_editor = null;
+    self.path_then = .none;
+    try self.path_prompt.show(" Open File ", initial);
+}
+
+/// FileManager::openFolder, with a path popup for the folder dialog.
+pub fn showOpenFolder(self: *App) !void {
+    const initial = try self.initPath();
+    defer if (initial.len > 0) self.allocator.free(initial);
+    self.path_purpose = .open_folder;
+    self.path_editor = null;
+    self.path_then = .none;
+    try self.path_prompt.show(" Open Folder ", initial);
+}
+
+fn acceptOpenFile(self: *App, path: []const u8) !void {
+    const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| {
+        self.path_prompt.fail("{s}: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    if (stat.kind == .directory) {
+        self.path_prompt.fail("{s} is a directory.", .{path});
+        return;
+    }
+    const copy = try self.allocator.dupe(u8, path);
+    defer self.allocator.free(copy);
+    if (!try self.openFile(copy)) return;
+    self.path_prompt.hide();
+    const real = std.Io.Dir.cwd().realPathFileAlloc(self.io, copy, self.allocator) catch return;
+    defer self.allocator.free(real);
+    if (std.fs.path.dirname(real)) |folder| try self.setInitPath(folder);
+}
+
+/// Adds a folder to the folder view; false with the reason in `message`.
+pub fn openFolder(self: *App, path: []const u8) !bool {
+    self.tree.addFolder(self.io, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // MultiFolderWindow::addFolderList ignores a folder already open.
+        error.AlreadyOpen => return true,
+        error.NotADirectory => {
+            self.path_prompt.fail("{s} is not a folder.", .{path});
+            return false;
+        },
+        else => {
+            self.path_prompt.fail("{s}: {s}", .{ path, @errorName(err) });
+            return false;
+        },
+    };
+    // The next Open Folder starts in the parent folder.
+    const real = std.Io.Dir.cwd().realPathFileAlloc(self.io, path, self.allocator) catch return true;
+    defer self.allocator.free(real);
+    if (std.fs.path.dirname(real)) |parent| try self.setInitPath(parent);
+    return true;
+}
+
+pub fn closeFolder(self: *App, index: usize) !void {
+    try self.tree.closeFolder(index);
+    if (self.tree.roots.items.len == 0 and self.focus == .tree) self.focus = .editor;
+}
+
+pub fn closeAllFolders(self: *App) void {
+    self.tree.closeAllFolders();
+    if (self.focus == .tree) self.focus = .editor;
+}
+
 fn acceptPath(self: *App) !void {
     const path = self.path_prompt.path();
+    if (self.path_purpose == .open_file) return self.acceptOpenFile(path);
+    if (self.path_purpose == .open_folder) {
+        if (try self.openFolder(path)) {
+            self.path_prompt.hide();
+            self.focus = .tree;
+        }
+        return;
+    }
     if (self.path_purpose == .save_as) {
         const editor = self.path_editor.?;
         // EditorManager::saveEditorAs does nothing for the same file.
@@ -1141,6 +1436,7 @@ fn writePath(self: *App) !void {
     const path = try self.allocator.dupe(u8, self.path_prompt.path());
     defer self.allocator.free(path);
     switch (self.path_purpose) {
+        .open_file, .open_folder => unreachable,
         .new_file => {
             const cwd = std.Io.Dir.cwd();
             // NewFileDialog::accept creates the location.
@@ -1188,7 +1484,7 @@ fn refreshTree(self: *App) void {
 }
 
 /// Returns false if the file could not be opened.
-fn openFile(self: *App, path: []const u8) !bool {
+pub fn openFile(self: *App, path: []const u8) !bool {
     const already_open = try self.findEditor(path) != null;
     if (!try self.openTab(path, true)) return false;
     self.focus = .editor;
@@ -1261,7 +1557,7 @@ fn syncDocument(self: *App, editor: *Editor) !void {
     const kind = server orelse return;
     const path = editor.path orelse return;
     const client = self.lsp_clients.getPtr(kind);
-    if (client.state == .stopped) try self.startServer(kind);
+    if (client.state == .stopped) try self.startServer(kind, path);
     if (client.state != .ready) return;
 
     if (editor.lsp.uri == null) {
@@ -1343,12 +1639,25 @@ fn closeDocument(self: *App, editor: *Editor) void {
     editor.semantic_tokens.clearRetainingCapacity();
 }
 
-fn startServer(self: *App, kind: LspServer) !void {
+/// Starts a server for `file`: in the open folder that holds it, or else
+/// in its own folder.
+fn startServer(self: *App, kind: LspServer, file: []const u8) !void {
     const client = self.lsp_clients.getPtr(kind);
-    if (self.lsp_root == null) {
-        self.lsp_root = try std.Io.Dir.cwd().realPathFileAlloc(self.io, self.tree.root.path, self.allocator);
+    const real_file = try std.Io.Dir.cwd().realPathFileAlloc(self.io, file, self.allocator);
+    defer self.allocator.free(real_file);
+    var root: []const u8 = std.fs.path.dirname(real_file) orelse real_file;
+    var folder_buffer: ?[:0]u8 = null;
+    defer if (folder_buffer) |buffer| self.allocator.free(buffer);
+    for (self.tree.roots.items) |folder| {
+        const real = std.Io.Dir.cwd().realPathFileAlloc(self.io, folder.path, self.allocator) catch continue;
+        if (std.mem.startsWith(u8, real_file, real) and real_file.len > real.len and std.fs.path.isSep(real_file[real.len])) {
+            folder_buffer = real;
+            root = real;
+            break;
+        }
+        self.allocator.free(real);
     }
-    try client.start(self.lsp_root.?);
+    try client.start(root);
     if (client.state == .failed) self.reportServerFailure(kind);
 }
 
@@ -1587,6 +1896,12 @@ fn startBuild(self: *App, command: BuildCommand) !void {
 }
 
 fn launch(self: *App, command: BuildCommand) !void {
+    // LiteBuild runs in the open file's folder (BUILD_DIR_PATH); without a
+    // file there is no build. zig looks for build.zig from there upward.
+    const folder = self.editorDir() orelse {
+        self.output.print(.err, "Open a file of the project to build it.", .{});
+        return;
+    };
     // Build what is on screen, not what was last saved.
     if (self.editor.modified and self.editor.path != null) try self.save();
 
@@ -1616,10 +1931,14 @@ fn launch(self: *App, command: BuildCommand) !void {
     try self.build_line.print(self.allocator, "{f}", .{argv});
 
     self.output.print(.command, "$ {s}", .{self.build_line.items});
-    self.runner.start(argv.list.items, self.tree.root.path) catch |err| {
+    const build_dir = try self.allocator.dupe(u8, folder);
+    self.runner.start(argv.list.items, build_dir) catch |err| {
+        self.allocator.free(build_dir);
         self.output.print(.err, "Could not start zig: {s}", .{@errorName(err)});
         return;
     };
+    if (self.build_dir) |old| self.allocator.free(old);
+    self.build_dir = build_dir;
     self.build_command = command;
     self.build_started = std.Io.Timestamp.now(self.io, .awake);
     self.output.setInputEnabled(self.runner.stdin != null);
@@ -1628,6 +1947,17 @@ fn launch(self: *App, command: BuildCommand) !void {
 fn stopBuild(self: *App) !void {
     self.queued_command = null;
     if (try self.runner.stop()) self.output.print(.warning, "Stopping...", .{});
+}
+
+/// LiteIDE's Build menu and Build Configuration, for the open file's
+/// folder.
+fn showBuildMenu(self: *App) !void {
+    const folder = self.editorDir() orelse {
+        self.output.print(.err, "Open a file of the project to build it.", .{});
+        self.bottom = .output;
+        return;
+    };
+    try self.build_menu.show(folder);
 }
 
 /// Moves finished output from the runner to the output panel. Called on every
@@ -1694,9 +2024,8 @@ fn jumpToProblem(self: *App, forward: bool) !void {
 
 /// Opens the file of a compiler location and puts the cursor there.
 fn jumpTo(self: *App, location: OutputPanel.Location) !void {
-    // Compiler paths are relative to the directory zig ran in, which is the
-    // tree root.
-    const root = self.tree.root.path;
+    // Compiler paths are relative to the folder zig ran in.
+    const root = self.build_dir orelse ".";
     const path = if (std.fs.path.isAbsolute(location.path) or std.mem.eql(u8, root, "."))
         try self.allocator.dupe(u8, location.path)
     else
@@ -1730,11 +2059,22 @@ fn samePath(self: *App, a: []const u8, b: []const u8) !bool {
 // ---------------------------------------------------------------------------
 
 /// `arena` is reset after the frame is rendered.
-pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
-    win.hideCursor();
+pub fn draw(self: *App, screen: vaxis.Window, arena: Allocator) !void {
+    screen.hideCursor();
     // The editor asks for a block cursor in overwrite mode.
-    win.setCursorShape(.default);
+    screen.setCursorShape(.default);
+    if (screen.height < 2) return;
 
+    // The menu bar takes the top row.
+    const win = screen.child(.{ .y_off = 1, .height = screen.height - 1 });
+    try self.drawBody(win, arena);
+    self.updateMenuState();
+    self.menu_bar.draw(screen.child(.{ .height = 1 }), screen.child(.{ .y_off = 1, .height = screen.height -| 2 }), self.theme);
+    // A message box stays over the menus.
+    if (self.prompt) |prompt| try self.drawPrompt(win.child(.{ .height = win.height -| 1 }), prompt, arena);
+}
+
+fn drawBody(self: *App, win: vaxis.Window, arena: Allocator) !void {
     const status_height: u16 = 1;
     const content_height: u16 = win.height -| status_height;
     const output_height: u16 = @min(12, content_height / 3);
@@ -1744,7 +2084,7 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     const editor_width: u16 = win.width -| tree_width;
 
     if (self.tree_visible) {
-        const tree_win = self.panel(win, 0, 0, tree_width, content_height, " Files ", .tree);
+        const tree_win = self.panel(win, 0, 0, tree_width, content_height, " Folders ", .tree);
         self.tree.draw(tree_win, self.theme, self.focus == .tree);
     }
 
@@ -1777,7 +2117,8 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     if (self.completion.visible and self.focus == .editor) {
         if (self.completion_items_anchor) |anchor| {
             if (try self.editor.screenCell(anchor.row, anchor.start)) |cell| {
-                try self.completion.draw(win.child(.{ .height = content_height }), cell.x, cell.y + 1, self.theme, arena);
+                // The cell is in screen coordinates.
+                try self.completion.draw(win.child(.{ .height = content_height }), cell.x - win.x_off, cell.y + 1 - win.y_off, self.theme, arena);
             }
         }
     }
@@ -1785,7 +2126,6 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     const screen = win.child(.{ .height = content_height });
     if (self.build_menu.visible) try self.build_menu.draw(screen, self.theme, arena);
     if (self.path_prompt.visible) self.path_prompt.draw(screen, self.theme);
-    if (self.prompt) |prompt| try self.drawPrompt(screen, prompt, arena);
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
 }
@@ -1852,6 +2192,13 @@ fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) 
             }
             line_count = 3;
             buttons = "[Y]es   Yes to [A]ll   [N]o";
+        },
+        .about => {
+            lines[0] = "zedit";
+            lines[1] = "A terminal IDE for Zig and C.";
+            lines[2] = "Zig " ++ @import("builtin").zig_version_string ++ ", libvaxis 0.6.0";
+            line_count = 3;
+            buttons = "[O]K";
         },
     }
     var text_width: usize = buttons.len;

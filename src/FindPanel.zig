@@ -134,6 +134,9 @@ fn focusedField(self: *FindPanel) *LineEdit {
     return if (self.field == .find) &self.find_field else &self.replace_field;
 }
 
+/// The letters the panel takes with Alt, before the menu mnemonics.
+pub const alt_keys = "wcrah";
+
 /// Keys while the panel has the focus.
 pub fn handleKey(self: *FindPanel, key: Key) !Action {
     const alt: Key.Modifiers = .{ .alt = true };

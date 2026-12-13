@@ -1,9 +1,11 @@
-//! The project browser. Directories are read when first expanded. `rows` is
-//! the flattened list of visible nodes, rebuilt when a directory opens or
-//! closes.
+//! The folder view (LiteIDE's MultiFolderWindow): the folders the user
+//! opened, each a top-level row, starting with none. Directories are read
+//! when first expanded. `rows` is the flattened list of visible nodes,
+//! rebuilt when a directory opens or closes or a folder is added or closed.
 //!
-//! `rows` points into the `children` lists of loaded directories. Those lists
-//! change only in `refresh`, which rebuilds `rows` afterwards.
+//! `rows` points into `roots` and the `children` lists of loaded
+//! directories. Those change only in `refresh`, `addFolder` and
+//! `closeFolder`, which rebuild `rows` afterwards.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -15,9 +17,9 @@ const Key = vaxis.Key;
 const FileTree = @This();
 
 allocator: Allocator,
-/// The directory zedit was started in; not drawn, its children are the top
-/// rows.
-root: Node,
+/// The open folders, in the order they were added; each allocated on its
+/// own so `rows` can point at it.
+roots: std.ArrayList(*Node) = .empty,
 rows: std.ArrayList(*Node) = .empty,
 selected: usize = 0,
 scroll: usize = 0,
@@ -28,10 +30,11 @@ pub const Node = struct {
     name: []u8,
     /// `name` made safe to print (control characters and invalid UTF-8 escaped).
     label: []u8,
-    /// Relative to the working directory, e.g. "src/main.zig".
+    /// The folder as it was opened, joined with the names below it, e.g.
+    /// "src/main.zig" in the folder ".".
     path: []u8,
     kind: Kind,
-    /// The root has depth 0, its children 1.
+    /// An open folder has depth 0, its children 1.
     depth: usize,
     expanded: bool = false,
     loaded: bool = false,
@@ -60,29 +63,97 @@ pub const Action = union(enum) {
     open_file: []const u8,
 };
 
-pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !FileTree {
-    const name = try allocator.dupe(u8, root_path);
-    errdefer allocator.free(name);
-    const label = try text_layout.sanitize(allocator, root_path);
-    errdefer allocator.free(label);
-    const path = try allocator.dupe(u8, root_path);
-    errdefer allocator.free(path);
-
-    var tree: FileTree = .{
-        .allocator = allocator,
-        .root = .{ .name = name, .label = label, .path = path, .kind = .directory, .depth = 0, .expanded = true },
-    };
-    errdefer tree.root.deinit(allocator);
-
-    try tree.loadChildren(io, &tree.root);
-    try tree.rebuildRows();
-    return tree;
+pub fn init(allocator: Allocator) FileTree {
+    return .{ .allocator = allocator };
 }
 
 pub fn deinit(self: *FileTree) void {
-    self.root.deinit(self.allocator);
+    for (self.roots.items) |root| {
+        root.deinit(self.allocator);
+        self.allocator.destroy(root);
+    }
+    self.roots.deinit(self.allocator);
     self.rows.deinit(self.allocator);
     self.* = undefined;
+}
+
+pub const AddError = error{ NotADirectory, AlreadyOpen } || Allocator.Error || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error ||
+    std.Io.Dir.StatFileError || std.Io.Dir.RealPathFileAllocError;
+
+/// Adds a folder, expanded and selected (MultiFolderWindow::addFolderList).
+/// A folder that is open already is not added again.
+pub fn addFolder(self: *FileTree, io: std.Io, folder: []const u8) AddError!void {
+    const stat = try std.Io.Dir.cwd().statFile(io, folder, .{});
+    if (stat.kind != .directory) return error.NotADirectory;
+    const real = try std.Io.Dir.cwd().realPathFileAlloc(io, folder, self.allocator);
+    defer self.allocator.free(real);
+    for (self.roots.items) |root| {
+        const other = std.Io.Dir.cwd().realPathFileAlloc(io, root.path, self.allocator) catch continue;
+        defer self.allocator.free(other);
+        if (std.mem.eql(u8, other, real)) return error.AlreadyOpen;
+    }
+
+    // Without trailing separators, except for the root directory.
+    var path_end = folder.len;
+    while (path_end > 1 and std.fs.path.isSep(folder[path_end - 1])) path_end -= 1;
+    const display = std.fs.path.basename(real);
+    const name = try self.allocator.dupe(u8, if (display.len == 0) real else display);
+    errdefer self.allocator.free(name);
+    const label = try text_layout.sanitize(self.allocator, name);
+    errdefer self.allocator.free(label);
+    const path = try self.allocator.dupe(u8, folder[0..path_end]);
+    errdefer self.allocator.free(path);
+
+    const node = try self.allocator.create(Node);
+    errdefer self.allocator.destroy(node);
+    node.* = .{ .name = name, .label = label, .path = path, .kind = .directory, .depth = 0, .expanded = true };
+    errdefer node.deinit(self.allocator);
+    try self.loadChildren(io, node);
+    try self.roots.append(self.allocator, node);
+    try self.rebuildRows();
+    for (self.rows.items, 0..) |row, i| {
+        if (row == node) self.selected = i;
+    }
+}
+
+/// The open folder the selected row belongs to.
+pub fn selectedFolder(self: *FileTree) ?usize {
+    if (self.rows.items.len == 0) return null;
+    var i = self.selected + 1;
+    while (i > 0) {
+        i -= 1;
+        const node = self.rows.items[i];
+        if (node.depth == 0) {
+            for (self.roots.items, 0..) |root, index| {
+                if (root == node) return index;
+            }
+        }
+    }
+    return null;
+}
+
+pub fn closeFolder(self: *FileTree, index: usize) Allocator.Error!void {
+    const root = self.roots.orderedRemove(index);
+    self.rows.clearRetainingCapacity();
+    root.deinit(self.allocator);
+    self.allocator.destroy(root);
+    try self.rebuildRows();
+}
+
+pub fn closeAllFolders(self: *FileTree) void {
+    self.rows.clearRetainingCapacity();
+    for (self.roots.items) |root| {
+        root.deinit(self.allocator);
+        self.allocator.destroy(root);
+    }
+    self.roots.clearRetainingCapacity();
+    self.selected = 0;
+    self.scroll = 0;
+}
+
+/// The paths of the open folders, as they were opened.
+pub fn folderPaths(self: *FileTree, out: *std.ArrayList([]const u8)) Allocator.Error!void {
+    for (self.roots.items) |root| try out.append(self.allocator, root.path);
 }
 
 fn loadChildren(self: *FileTree, io: std.Io, node: *Node) !void {
@@ -137,7 +208,10 @@ fn joinPath(allocator: Allocator, folder: []const u8, name: []const u8) ![]u8 {
 
 fn rebuildRows(self: *FileTree) Allocator.Error!void {
     self.rows.clearRetainingCapacity();
-    try self.addVisibleChildren(&self.root);
+    for (self.roots.items) |root| {
+        try self.rows.append(self.allocator, root);
+        if (root.expanded) try self.addVisibleChildren(root);
+    }
     if (self.selected >= self.rows.items.len) self.selected = self.rows.items.len -| 1;
 }
 
@@ -181,9 +255,9 @@ pub fn handleKey(self: *FileTree, io: std.Io, key: Key) !Action {
     return .none;
 }
 
-/// Paths of the directories whose entries are loaded, the root first.
+/// Paths of the directories whose entries are loaded, each folder first.
 pub fn loadedDirectories(self: *FileTree, out: *std.ArrayList([]const u8)) Allocator.Error!void {
-    try self.appendLoaded(&self.root, out);
+    for (self.roots.items) |root| try self.appendLoaded(root, out);
 }
 
 fn appendLoaded(self: *FileTree, node: *Node, out: *std.ArrayList([]const u8)) Allocator.Error!void {
@@ -207,13 +281,15 @@ pub fn refresh(self: *FileTree, io: std.Io) !void {
     // The old nodes are freed below; nothing may point at them meanwhile.
     self.rows.clearRetainingCapacity();
 
-    var old = self.root.children;
-    self.root.children = .empty;
-    defer {
-        for (old.items) |*child| child.deinit(self.allocator);
-        old.deinit(self.allocator);
+    for (self.roots.items) |root| {
+        var old = root.children;
+        root.children = .empty;
+        defer {
+            for (old.items) |*child| child.deinit(self.allocator);
+            old.deinit(self.allocator);
+        }
+        try self.reload(io, root, old.items);
     }
-    try self.reload(io, &self.root, old.items);
     try self.rebuildRows();
 
     self.selected = @min(selected_index, self.rows.items.len -| 1);
@@ -295,7 +371,7 @@ pub fn draw(self: *FileTree, win: vaxis.Window, theme: Theme, focused: bool) voi
         };
         const after_marker = win.printSegment(.{ .text = marker, .style = style }, .{
             .row_offset = screen_row,
-            .col_offset = @intCast(@min((node.depth - 1) * 2, win.width)),
+            .col_offset = @intCast(@min(node.depth * 2, win.width)),
             .wrap = .none,
         });
         _ = win.printSegment(.{ .text = node.label, .style = style }, .{
@@ -315,7 +391,11 @@ const testing = std.testing;
 fn rowPaths(tree: *FileTree, root: []const u8, out: *std.ArrayList(u8)) !void {
     out.clearRetainingCapacity();
     for (tree.rows.items) |node| {
-        try out.appendSlice(testing.allocator, node.path[root.len + 1 ..]);
+        if (node.depth == 0) {
+            try out.appendSlice(testing.allocator, "/");
+        } else {
+            try out.appendSlice(testing.allocator, node.path[root.len + 1 ..]);
+        }
         try out.append(testing.allocator, if (node.expanded) '+' else ' ');
     }
 }
@@ -330,23 +410,65 @@ test "refresh keeps expanded directories and the selection" {
 
     const root = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
     defer testing.allocator.free(root);
-    var tree = try FileTree.init(testing.allocator, io, root);
+    var tree = FileTree.init(testing.allocator);
     defer tree.deinit();
+    try tree.addFolder(io, root);
     var paths: std.ArrayList(u8) = .empty;
     defer paths.deinit(testing.allocator);
 
+    _ = try tree.handleKey(io, .{ .codepoint = Key.down });
     _ = try tree.handleKey(io, .{ .codepoint = Key.enter }); // a
     _ = try tree.handleKey(io, .{ .codepoint = Key.down });
     _ = try tree.handleKey(io, .{ .codepoint = Key.enter }); // a/b
     _ = try tree.handleKey(io, .{ .codepoint = Key.down });
     _ = try tree.handleKey(io, .{ .codepoint = Key.down }); // m.zig
     try rowPaths(&tree, root, &paths);
-    try testing.expectEqualStrings("a+a/b+a/b/x.zig m.zig ", paths.items);
+    try testing.expectEqualStrings("/+a+a/b+a/b/x.zig m.zig ", paths.items);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "a/b/new.zig", .data = "" });
     try tmp.dir.writeFile(io, .{ .sub_path = "c.zig", .data = "" });
     try tree.refresh(io);
     try rowPaths(&tree, root, &paths);
-    try testing.expectEqualStrings("a+a/b+a/b/new.zig a/b/x.zig c.zig m.zig ", paths.items);
+    try testing.expectEqualStrings("/+a+a/b+a/b/new.zig a/b/x.zig c.zig m.zig ", paths.items);
     try testing.expectEqualStrings("m.zig", tree.rows.items[tree.selected].name);
+}
+
+test "folders are added once and closed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "one/x");
+    try tmp.dir.createDirPath(io, "two");
+    try tmp.dir.writeFile(io, .{ .sub_path = "two/t.zig", .data = "" });
+    const base = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(base);
+    const one = try std.fmt.allocPrint(testing.allocator, "{s}/one/", .{base});
+    defer testing.allocator.free(one);
+    const two = try std.fmt.allocPrint(testing.allocator, "{s}/two", .{base});
+    defer testing.allocator.free(two);
+    const file = try std.fmt.allocPrint(testing.allocator, "{s}/two/t.zig", .{base});
+    defer testing.allocator.free(file);
+
+    var tree = FileTree.init(testing.allocator);
+    defer tree.deinit();
+    try testing.expectEqual(0, tree.rows.items.len);
+    try tree.addFolder(io, one);
+    try tree.addFolder(io, two);
+    try testing.expectError(error.AlreadyOpen, tree.addFolder(io, one));
+    try testing.expectError(error.NotADirectory, tree.addFolder(io, file));
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(testing.allocator);
+    for (tree.rows.items) |node| {
+        try names.appendSlice(testing.allocator, node.label);
+        try names.append(testing.allocator, ' ');
+    }
+    try testing.expectEqualStrings("one x two t.zig ", names.items);
+    // The trailing separator is dropped from the path.
+    try testing.expect(std.mem.endsWith(u8, tree.rows.items[0].path, "/one"));
+    // The new folder is selected.
+    try testing.expectEqual(1, tree.selectedFolder());
+    try tree.closeFolder(0);
+    try testing.expectEqual(2, tree.rows.items.len);
+    tree.closeAllFolders();
+    try testing.expectEqual(0, tree.rows.items.len);
 }

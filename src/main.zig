@@ -37,11 +37,25 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    const root_path = if (args.len > 1) args[1] else ".";
-
     // Before raw mode, so start-up errors print normally.
-    var app = try App.init(gpa, io, root_path);
+    var app = try App.init(gpa, io);
     defer app.deinit();
+    app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
+    // As LiteIDE's arguments: folders go to the folder view, files open.
+    for (args[1..]) |arg| {
+        const stat = std.Io.Dir.cwd().statFile(io, arg, .{}) catch |err| {
+            std.debug.print("zedit: {s}: {s}\n", .{ arg, @errorName(err) });
+            return;
+        };
+        if (stat.kind == .directory) {
+            if (!try app.openFolder(arg)) {
+                std.debug.print("zedit: {s}: {s}\n", .{ arg, app.path_prompt.message.items });
+                return;
+            }
+        } else if (!try app.openFile(arg)) {
+            return;
+        }
+    }
 
     var tty_buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &tty_buffer);
@@ -60,7 +74,6 @@ pub fn main(init: std.process.Init) !void {
     app.build_menu.lister.waker = .{ .context = &loop, .wake = wakeLoop };
     for (&app.lsp_clients.values) |*client| client.waker = .{ .context = &loop, .wake = wakeLoop };
     app.search_panel.setClipboard(&app.clipboard);
-    app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
     app.find.setClipboard(&app.clipboard);
     app.quick_open.setClipboard(&app.clipboard);
     app.path_prompt.setClipboard(&app.clipboard);
@@ -127,6 +140,7 @@ test {
     _ = @import("BuildMenu.zig");
     _ = @import("LspClient.zig");
     _ = @import("Completion.zig");
+    _ = @import("MenuBar.zig");
     _ = @import("LineEdit.zig");
     _ = @import("FindPanel.zig");
     _ = @import("QuickOpen.zig");

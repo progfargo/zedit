@@ -1,7 +1,7 @@
 # zedit
 
-A terminal IDE for Zig: a file tree, an editor and an output panel in one
-terminal window.
+A terminal IDE for Zig: a menu bar, a folder view, an editor and an output
+panel in one terminal window.
 
 zedit is modeled on [LiteIDE](https://github.com/visualfc/liteide). Its
 keys and behavior are LiteIDE's wherever a terminal allows; the places
@@ -14,8 +14,8 @@ Requires **Zig 0.17.1**.
 
 ```sh
 zig build              # builds zig-out/bin/zedit
-zig build run          # opens the current folder
-zig build run -- path  # opens another folder
+zig build run          # starts with no folder open
+zig build run -- paths # folders go to the folder view, files are opened
 zig build test         # runs the unit tests
 ```
 
@@ -37,17 +37,22 @@ language is shown without colors.
 
 | Key | Where | Action |
 |---|---|---|
+| F10 | anywhere | select the menu bar |
+| Alt+F, E, I, V, T, B, H | anywhere | open the File, Edit, Find, View, Tools, Build or Help menu (a panel's own Alt keys come first) |
+| ← → | menu bar | previous / next menu |
+| ↑ ↓ Home End, a letter | menu | choose an item; a letter selects the next item starting with it |
+| Enter, → / Escape, ← | menu | run the item or open its submenu / go back one level |
 | F6 | anywhere | move the focus to the next panel |
-| Alt+0 | anywhere | hide / show the file tree |
+| Alt+0 | anywhere | hide / show the folder view |
 | Ctrl+B, F7 | anywhere | `zig build` |
 | Ctrl+R, Ctrl+F7 | anywhere | `zig build run`; a running command is stopped first |
 | Ctrl+T | anywhere | `zig build test` |
 | F8 | anywhere | stop the running command |
-| Alt+B | anywhere | build popup: the project's build steps and build arguments |
 | F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
 | Ctrl+S | anywhere | save (asks for a name if the file has none) |
 | Ctrl+Shift+S | anywhere | save as (needs a terminal that tells it from Ctrl+S) |
 | Ctrl+N | anywhere | new file |
+| Ctrl+O | anywhere | open a file |
 | Ctrl+Q | anywhere | quit; asks about each file with unsaved changes (press twice while a build runs) |
 | Alt+← / Alt+→ | anywhere | navigate backward / forward through the navigation history |
 | Ctrl+W | anywhere | close the current file; asks first if it has unsaved changes |
@@ -60,9 +65,9 @@ language is shown without colors.
 | Escape | anywhere | close the find panel |
 | Ctrl+Shift+F | anywhere | File Search form (needs a terminal that tells it from Ctrl+F; otherwise Alt+2, then Alt+N) |
 | Alt+1 / Alt+2 | anywhere | show the Output / Search Result panel at the bottom |
-| ↑ ↓ PgUp PgDn Home End | file tree | move the selection |
-| Enter | file tree | open a file, or expand/collapse a folder |
-| → ← | file tree | expand / collapse; ← on a file selects its folder |
+| ↑ ↓ PgUp PgDn Home End | folder view | move the selection |
+| Enter | folder view | open a file, or expand/collapse a folder |
+| → ← | folder view | expand / collapse; ← on a file selects its folder |
 | arrows, End, PgUp, PgDn | editor | move the cursor; with Shift, select |
 | Home | editor | first non-blank character, then column 0; with Shift, select |
 | Ctrl+← / Ctrl+→ | editor | previous / next word; with Shift, select |
@@ -169,10 +174,23 @@ language is shown without colors.
   Files with several hard links, files whose owner cannot be reproduced, and
   files in read-only directories are overwritten in place instead. Ctrl+S on
   an unmodified file does nothing.
-- **File tree:** shows hidden files; symlinks to folders behave as folders;
-  names are escaped before they reach the terminal. Opened folders are
-  watched, so files created, deleted or renamed by other programs show up;
-  expanded folders and the selection are kept.
+- **Menus:** the bar on the top row has File, Edit, Find, View, Tools, Build
+  and Help, with each item's key on its right. Items that cannot run are
+  shown dimmed and skipped: Undo and Redo without history, Navigate
+  Backward and Forward at the ends of the history, the folder items with
+  no folder open, the build items for an untitled file and Stop Action
+  while nothing runs. Hide SideBar and the shown output window are checked.
+  Running an editing item works as its key does in the editor.
+- **Folders:** zedit starts with no folder open. File > Open Folder adds a
+  folder through a popup, starting in the home folder and then in the
+  parent of the folder added last; a folder already open is not added
+  again. Each folder is a top row, expanded when added. Close Folder closes
+  the folder of the selected row; Close All Folders closes all of them.
+  Folders given on the command line are added and files opened.
+- **Folder view:** shows hidden files; symlinks to folders behave as
+  folders; names are escaped before they reach the terminal. Opened folders
+  are watched, so files created, deleted or renamed by other programs show
+  up; expanded folders and the selection are kept.
 - **Files changed on disk:** open files are watched. When another program
   changes one, zedit asks "This file has been modified on the drive. Do you
   want to reload the file from disk?" with Yes, Yes to All (also Enter) and
@@ -182,8 +200,9 @@ language is shown without colors.
   an open file is deleted, zedit asks "Do you want to close the editor?" with
   Yes, Yes to All and No (also Enter); closing a file with unsaved changes
   still asks about saving them.
-- **Layout:** the file tree takes the full height on the left; the find panel
-  (while open) and the output panel sit under the editor.
+- **Layout:** the menu bar is on top; the folder view takes the rest of the
+  height on the left; the find panel (while open) and the output panel sit
+  under the editor.
 - **Tabs:** opening a file that is already open switches to its tab; other
   files open in a new tab at the end. A tab shows the file name with ` *`
   while it has unsaved changes; tabs that do not fit scroll, marked with `<`
@@ -205,7 +224,7 @@ language is shown without colors.
   the popup open.
 - **Go to file:** Ctrl+P opens Quick Open with the file filter. It lists the
   open files (marked `*`, sorted), then the files found in the open file's
-  folder and then the tree's folder (marked `f`): in each folder entries go by
+  folder and then the open folders (marked `f`): in each folder entries go by
   name ignoring case, folders are entered as they come, hidden entries are
   skipped, and only files with known suffixes are listed, up to 100000. The
   input is matched anywhere in the path, ignoring case; under three
@@ -213,9 +232,11 @@ language is shown without colors.
   starts with the input is selected, else the first row; ↑ and ↓ wrap. A
   path to an existing file that matches nothing becomes a row. Typing `:`
   first switches to go to line, and removing it switches back.
+- **Open File:** a popup asks for the path, starting where the last opened
+  file was, or else as Open Folder does.
 - **New File and Save As:** a popup asks for the path. New File starts in the
-  open file's folder, creates missing folders, creates the empty file and
-  opens it. Save As starts with the file's path and needs an existing folder;
+  open file's folder (else the first open folder, else the home folder),
+  creates missing folders, creates the empty file and opens it. Save As starts with the file's path and needs an existing folder;
   saving under the same name does nothing. Replacing an existing file asks
   first (New File: Yes, No, Abort; Save As: Yes, No). A file open in another
   tab cannot be the target.
@@ -240,15 +261,16 @@ language is shown without colors.
   expression with whole word becomes `\b...\b`.
 - **Building:** the output is cleared before each command. Build and Test
   refuse to start while a command runs; Build and Run stops it first.
-  `zig build` runs in the folder zedit was opened on, without blocking the
-  editor. The open file is saved first. stdout and stderr share one pipe, so
+  `zig build` runs in the open file's folder (it finds `build.zig` there
+  or in a folder above), without blocking the editor; an untitled file has
+  no build. The open file is saved first. stdout and stderr share one pipe, so
   their order is kept; ANSI escape sequences are removed and carriage returns
   behave as in a terminal. Compiler locations (`file:line:col: error:`) can be
   opened from the output. A running program can read typed input. Stopping
   sends SIGINT, then SIGTERM after 200 ms, then SIGKILL after another 100 ms,
   to the whole process group so programs started by `zig build run` stop too.
-- **Build steps and arguments:** Alt+B lists the steps of the project's
-  build (`zig build -l`, with the build arguments) with their descriptions;
+- **Build steps and arguments:** Build > Build Configuration lists the
+  steps of the project's build (`zig build -l`, with the build arguments) with their descriptions;
   the default step, or the step run last, is selected. Enter runs the step
   like the build keys do, except that it does not stop a running command.
   Build arguments (such as `-Doptimize=ReleaseFast`) are added to every
@@ -257,8 +279,8 @@ language is shown without colors.
   quotes group, and three double quotes in a row stand for one.
 - **Dialogs and message boxes** open in the middle of the screen.
 - **Syntax highlighting:** from the language server's semantic tokens. A
-  server starts, in the folder zedit was opened on, when the first file of
-  its language is opened; open files are kept in sync with it as they are
+  server starts when the first file of its language is opened, in the open
+  folder that holds that file or else in the file's folder; open files are kept in sync with it as they are
   edited, saved and closed. Until new tokens arrive, the colors move along
   with the edits. A server that is missing or exits is reported in the
   output, and its files are shown without colors. What gets colored is what
@@ -279,18 +301,25 @@ language is shown without colors.
   that cannot send Ctrl+Tab or Ctrl+Shift+F.
 - **Editing:** Ctrl+Shift+Enter on the first line inserts an empty line above
   instead of below.
+- **Menus:** there are no Recent and Debug menus, and no items for windows,
+  projects, printing, folding, case conversion, tab conversion, editor
+  settings or Quick Open's other modes. Close Folder is in the File menu
+  instead of the folder view's context menu. A letter selects items by
+  their first letter instead of an underlined one.
+- **Folders:** zedit starts empty instead of restoring the last session's
+  folders and files.
 - **Untitled files:** zedit starts with an empty untitled tab, which the first
   opened file replaces. Ctrl+S on an untitled file, and "Save" for one while
   closing or quitting, asks for a name.
-- **Dialogs:** New File and Save As ask for a path in a popup. With no file
-  open, New File starts in the tree's folder instead of the home folder.
-  There are no file templates.
+- **Dialogs:** New File, Open File, Open Folder and Save As ask for a path
+  in a popup. With no file open, New File starts in the first open folder
+  instead of the home folder. There are no file templates.
 - **Settings:** find and File Search options and the build arguments last
   for the session only.
-- **Building:** the build popup takes the place of the Build menu and the
-  Build Configuration dialog, and Alt+B opens it (neither has a default
-  key). Its steps come from the project's `build.zig` instead of a build
-  definition file; only the build and run arguments can be configured.
+- **Building:** the build popup takes the place of the Build Configuration
+  dialog and lists the steps from the project's `build.zig` instead of a
+  build definition file; only the build and run arguments can be
+  configured.
 - **Find and replace:** a regular expression's empty matches are skipped
   instead of keeping Find Next in place and making Replace All run forever.
 - **File Search:** the filter list starts with `*.zig;*.zon` instead of
@@ -331,5 +360,7 @@ language is shown without colors.
 - [x] Highlighting from language servers (ZLS, clangd)
 - [x] Code completion from language servers
 - [ ] Language servers: diagnostics, go to definition, outline
-- [x] Refresh the file tree; detect files changed on disk
+- [x] Refresh the folder view; detect files changed on disk
 - [x] Save As / new file
+- [x] Menu bar; opening several folders
+- [ ] Settings in the menus (no configuration files to edit)

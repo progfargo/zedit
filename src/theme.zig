@@ -33,6 +33,13 @@ pub const Theme = struct {
     input: Style,
     /// The match in a File Search result line.
     search_highlight: Style,
+    /// The menu bar and its pull-down menus.
+    menu: Style,
+    /// The selected title or item.
+    menu_selected: Style,
+    /// The item whose submenu is open.
+    menu_open: Style,
+    menu_disabled: Style,
     /// One style per LiteIDE color-scheme entry.
     syntax: SyntaxStyles,
 
@@ -70,6 +77,10 @@ pub const truecolor: Theme = .{
     .input = .{ .fg = rgb(0xdcdfe4), .bg = rgb(0x2c313a) },
     // LiteIDE's result highlight color (56, 169, 235).
     .search_highlight = .{ .fg = rgb(0x1c1f24), .bg = rgb(0x38a9eb) },
+    .menu = .{ .fg = rgb(0x1c1f24), .bg = rgb(0xc8ccd4) },
+    .menu_selected = .{ .fg = rgb(0x1c1f24), .bg = rgb(0x4fa3e0) },
+    .menu_open = .{ .fg = rgb(0x1c1f24), .bg = rgb(0x9aa3ae) },
+    .menu_disabled = .{ .fg = rgb(0x7f848e), .bg = rgb(0xc8ccd4) },
     // LiteIDE's default scheme assigns the categories below; its colors are
     // for a white background, so these are mid-tones in the same hues.
     // Function, FuncDecl and Symbol are plain text there.
@@ -100,6 +111,7 @@ const yellow = 3;
 const blue = 4;
 const magenta = 5;
 const cyan = 6;
+const white = 7;
 const bright_black = 8;
 
 pub const basic16: Theme = .{
@@ -120,6 +132,10 @@ pub const basic16: Theme = .{
     .find_match = .{ .ul_style = .single },
     .input = .{ .ul_style = .single },
     .search_highlight = .{ .reverse = true },
+    .menu = .{ .fg = .{ .index = black }, .bg = .{ .index = white } },
+    .menu_selected = .{ .fg = .{ .index = black }, .bg = .{ .index = green } },
+    .menu_open = .{ .fg = .{ .index = black }, .bg = .{ .index = cyan } },
+    .menu_disabled = .{ .fg = .{ .index = bright_black }, .bg = .{ .index = white } },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .fg = .{ .index = blue }, .bold = true },
@@ -158,6 +174,10 @@ pub const monochrome: Theme = .{
     .find_match = .{ .ul_style = .single },
     .input = .{ .ul_style = .single },
     .search_highlight = .{ .reverse = true },
+    .menu = .{ .reverse = true },
+    .menu_selected = .{ .bold = true },
+    .menu_open = .{},
+    .menu_disabled = .{ .reverse = true, .dim = true },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .bold = true },

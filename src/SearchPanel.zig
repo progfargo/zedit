@@ -251,6 +251,9 @@ fn focusedHistory(self: *SearchPanel) *History {
     };
 }
 
+/// The letters the panel takes with Alt, before the menu mnemonics.
+pub const alt_keys = "wcrsudn";
+
 fn formKey(self: *SearchPanel, key: Key) !Action {
     const alt: Key.Modifiers = .{ .alt = true };
     if (key.matches(Key.tab, .{})) {
