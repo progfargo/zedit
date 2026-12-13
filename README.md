@@ -29,7 +29,9 @@ downloaded by `zig build`.
 | Ctrl+T | anywhere | `zig build test` |
 | F8 | anywhere | stop the running command (LiteIDE has no default key for Stop) |
 | F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
-| Ctrl+S | anywhere | save |
+| Ctrl+S | anywhere | save (asks for a name if the file has none) |
+| Ctrl+Shift+S | anywhere | save as (needs a terminal that tells it from Ctrl+S) |
+| Ctrl+N | anywhere | new file |
 | Ctrl+Q | anywhere | quit; asks about each file with unsaved changes (press twice while a build runs) |
 | Ctrl+W | anywhere | close the current file; asks first if it has unsaved changes |
 | Ctrl+Tab, Alt+. / Ctrl+Shift+Tab, Alt+, | anywhere | next / previous tab (Ctrl+Tab needs a terminal that can send it) |
@@ -135,6 +137,17 @@ downloaded by `zig build`.
   Enter), No (N) and Cancel (C or Escape). Closing a tab selects the one to
   its right, or else the one to its left. zedit starts with an empty
   untitled tab, which the first opened file replaces.
+- **New File and Save As:** a popup asks for the path where LiteIDE shows
+  a dialog. New File starts in the open file's folder (LiteIDE: the home
+  folder when no file is open; zedit uses the tree's folder), creates
+  missing folders, creates the empty file and opens it. Save As starts with
+  the file's path and needs an existing folder; saving under the same name
+  does nothing, as in LiteIDE. Replacing an existing file asks first (New
+  File: Yes, No, Abort; Save As: Yes, No). A file open in another tab
+  cannot be the target. Ctrl+S on an unmodified file does nothing, as in
+  LiteIDE; on an untitled file, and when "Save" is chosen for one while
+  closing or quitting, it asks for a name. The file tree is read again
+  after a file is created.
 - **File Search:** follows LiteIDE's File Search in its Search Result
   window. The form's defaults are LiteIDE's (whole word, match case and
   regular expression off; subdirectories and auto switch on; the directory
@@ -193,4 +206,4 @@ downloaded by `zig build`.
 - [x] Search in files (LiteIDE File Search)
 - [ ] ZLS: diagnostics, completion, go to definition, outline
 - [ ] Refresh the file tree; detect files changed on disk
-- [ ] Save As / new file
+- [x] Save As / new file

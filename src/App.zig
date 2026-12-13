@@ -25,6 +25,7 @@ const QuickOpen = @import("QuickOpen.zig");
 const FileSearch = @import("FileSearch.zig");
 const SearchPanel = @import("SearchPanel.zig");
 const Regex = @import("Regex.zig");
+const PathPrompt = @import("PathPrompt.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -72,6 +73,12 @@ should_quit: bool = false,
 quit_confirmation_pending: bool = false,
 /// A question waiting for an answer (QMessageBox); it takes every key.
 prompt: ?Prompt = null,
+/// The New File / Save As popup and what it is for.
+path_prompt: PathPrompt,
+path_purpose: PathPurpose = .new_file,
+/// Save As: the editor to save, and what to do once it is saved.
+path_editor: ?*Editor = null,
+path_then: Then = .none,
 /// While quitting: the next editor to ask about.
 quit_next: usize = 0,
 
@@ -84,12 +91,19 @@ build_output: std.ArrayList(u8) = .empty,
 
 pub const Bottom = enum { output, search };
 
-/// "Save changes to <file>?" with Save, No and Cancel
-/// (EditorManager::closeEditor).
-const Prompt = struct {
-    editor: *Editor,
-    reason: enum { close, quit },
+const Prompt = union(enum) {
+    /// "Save changes to <file>?" with Save, No and Cancel
+    /// (EditorManager::closeEditor).
+    save_changes: struct { editor: *Editor, reason: Then },
+    /// "<path> already exists. Do you want to replace it?" for the path in
+    /// `path_prompt`.
+    replace,
 };
+
+const PathPurpose = enum { new_file, save_as };
+
+/// What a save started by closing or quitting continues with.
+const Then = enum { none, close, quit };
 
 pub const Focus = enum {
     tree,
@@ -129,6 +143,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .quick_open = QuickOpen.init(allocator),
         .file_search = FileSearch.init(allocator, io),
         .search_panel = search_panel,
+        .path_prompt = PathPrompt.init(allocator),
     };
     try app.editors.append(allocator, editor);
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
@@ -149,6 +164,7 @@ pub fn deinit(self: *App) void {
     self.quick_open.deinit();
     self.file_search.deinit();
     self.search_panel.deinit();
+    self.path_prompt.deinit();
     self.search_files.deinit(self.allocator);
     self.search_matches.deinit(self.allocator);
     self.build_output.deinit(self.allocator);
@@ -181,6 +197,12 @@ pub fn handleKey(self: *App, key: Key) void {
 
 pub fn handlePaste(self: *App, text: []const u8) void {
     if (self.prompt != null) return;
+    if (self.path_prompt.visible) {
+        self.path_prompt.paste(text) catch |err| {
+            self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+        };
+        return;
+    }
     self.quit_confirmation_pending = false;
     if (self.quick_open.visible) {
         self.quick_open.paste(text) catch |err| {
@@ -208,6 +230,14 @@ pub fn handlePaste(self: *App, text: []const u8) void {
 
 fn dispatchKey(self: *App, key: Key) !void {
     if (self.prompt != null) return self.answerPrompt(key);
+    if (self.path_prompt.visible) {
+        switch (try self.path_prompt.handleKey(key)) {
+            .none => {},
+            .cancel => self.cancelPath(),
+            .accept => try self.acceptPath(),
+        }
+        return;
+    }
     // The popup takes every key while it is open, as a Qt popup does.
     if (self.quick_open.visible) {
         switch (try self.quick_open.handleKey(key)) {
@@ -225,7 +255,10 @@ fn dispatchKey(self: *App, key: Key) !void {
     if (key.matches('q', .{ .ctrl = true })) return self.requestQuit();
     self.quit_confirmation_pending = false;
 
+    // LiteIDE: SaveFileAs (QKeySequence::SaveAs), New (QKeySequence::New).
+    if (key.matches('s', .{ .ctrl = true, .shift = true })) return self.showSaveAs(self.editor, .none);
     if (key.matches('s', .{ .ctrl = true })) return self.save();
+    if (key.matches('n', .{ .ctrl = true })) return self.showNewFile();
     // LiteIDE: CloseFile "Ctrl+W", GotoNextTab "Ctrl+Tab", GotoPreviusTab
     // "Ctrl+Shift+Tab". Legacy terminals cannot send Ctrl+Tab; Alt+. and
     // Alt+, do the same.
@@ -502,7 +535,7 @@ fn closeEditor(self: *App, index: usize) !void {
     if (editor.modified) {
         self.setCurrent(index);
         self.focus = .editor;
-        self.prompt = .{ .editor = editor, .reason = .close };
+        self.prompt = .{ .save_changes = .{ .editor = editor, .reason = .close } };
         return;
     }
     try self.removeEditor(index);
@@ -524,7 +557,13 @@ fn removeEditor(self: *App, index: usize) !void {
 }
 
 fn answerPrompt(self: *App, key: Key) !void {
-    const prompt = self.prompt.?;
+    switch (self.prompt.?) {
+        .save_changes => |question| try self.answerSaveChanges(key, question.editor, question.reason),
+        .replace => try self.answerReplace(key),
+    }
+}
+
+fn answerSaveChanges(self: *App, key: Key, editor: *Editor, reason: Then) !void {
     const Answer = enum { save, no, cancel };
     const answer: Answer = if (key.matchesAny(&.{ 's', 'y' }, .{}) or key.codepoint == Key.enter)
         .save
@@ -535,32 +574,167 @@ fn answerPrompt(self: *App, key: Key) !void {
     else
         return;
     self.prompt = null;
-    const index = std.mem.indexOfScalar(*Editor, self.editors.items, prompt.editor) orelse return;
     switch (answer) {
         .cancel => {
-            if (prompt.reason == .quit) self.output.print(.info, "Quit canceled.", .{});
+            if (reason == .quit) self.output.print(.info, "Quit canceled.", .{});
             return;
         },
         .save => {
-            if (prompt.editor.path == null) {
-                self.output.print(.warning, "{s} has no file name; Save As is not available yet.", .{prompt.editor.displayName()});
-                return;
-            }
-            prompt.editor.save(self.io) catch |err| {
-                self.output.print(.err, "Saving {s} failed: {s}", .{ prompt.editor.displayName(), @errorName(err) });
+            // An untitled file needs a name first; closing or quitting goes
+            // on once it is saved.
+            if (editor.path == null) return self.showSaveAs(editor, reason);
+            editor.save(self.io) catch |err| {
+                self.output.print(.err, "Saving {s} failed: {s}", .{ editor.displayName(), @errorName(err) });
                 return;
             };
-            self.output.print(.success, "Saved {s}", .{prompt.editor.displayName()});
+            self.output.print(.success, "Saved {s}", .{editor.displayName()});
         },
         .no => {},
     }
-    switch (prompt.reason) {
+    try self.continueAfterSave(editor, reason);
+}
+
+fn continueAfterSave(self: *App, editor: *Editor, then: Then) !void {
+    const index = std.mem.indexOfScalar(*Editor, self.editors.items, editor) orelse return;
+    switch (then) {
+        .none => {},
         .close => try self.removeEditor(index),
         .quit => {
             self.quit_next = index + 1;
             self.continueQuit();
         },
     }
+}
+
+/// NewFileDialog's overwrite question has Yes, No and Abort; No skips the
+/// file, so nothing is created. QFileDialog's has Yes and No.
+fn answerReplace(self: *App, key: Key) !void {
+    const yes = key.matches('y', .{}) or key.codepoint == Key.enter;
+    const no = key.matches('n', .{});
+    const abort = key.matches(Key.escape, .{}) or (self.path_purpose == .new_file and key.matches('a', .{}));
+    if (!yes and !no and !abort) return;
+    self.prompt = null;
+    if (yes) return self.writePath();
+    if (no and self.path_purpose == .new_file) self.path_prompt.fail("No files could be created.", .{});
+}
+
+// ---------------------------------------------------------------------------
+// New File and Save As
+// ---------------------------------------------------------------------------
+
+/// The folder new files start in: the open file's (FileManager::newFile),
+/// or else the tree's folder where LiteIDE uses the home folder.
+fn newFileFolder(self: *App, arena: Allocator) ![]const u8 {
+    const folder = self.editorDir() orelse self.tree.root.path;
+    if (std.mem.eql(u8, folder, ".")) return "";
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ folder, if (std.mem.endsWith(u8, folder, "/")) "" else "/" });
+}
+
+fn showNewFile(self: *App) !void {
+    const folder = try self.newFileFolder(self.allocator);
+    defer if (folder.len > 0) self.allocator.free(folder);
+    self.path_purpose = .new_file;
+    self.path_editor = null;
+    self.path_then = .none;
+    try self.path_prompt.show(" New File ", folder);
+}
+
+/// EditorManager::saveEditorAs; LiteIDE has no untitled files, zedit asks
+/// for their name here too.
+fn showSaveAs(self: *App, editor: *Editor, then: Then) !void {
+    const folder = try self.newFileFolder(self.allocator);
+    defer if (folder.len > 0) self.allocator.free(folder);
+    self.path_purpose = .save_as;
+    self.path_editor = editor;
+    self.path_then = then;
+    try self.path_prompt.show(" Save As ", editor.path orelse folder);
+}
+
+fn cancelPath(self: *App) void {
+    self.path_prompt.hide();
+    if (self.path_then == .quit) self.output.print(.info, "Quit canceled.", .{});
+    self.path_editor = null;
+    self.path_then = .none;
+}
+
+fn acceptPath(self: *App) !void {
+    const path = self.path_prompt.path();
+    if (self.path_purpose == .save_as) {
+        const editor = self.path_editor.?;
+        // EditorManager::saveEditorAs does nothing for the same file.
+        if (editor.path) |current| if (try self.samePath(current, path)) {
+            self.path_prompt.hide();
+            return;
+        };
+    }
+    if (try self.findEditor(path)) |index| {
+        if (self.path_purpose == .new_file or self.editors.items[index] != self.path_editor) {
+            self.path_prompt.fail("{s} is open in another tab; close it first.", .{path});
+            return;
+        }
+    }
+    const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return self.writePath(),
+        else => {
+            self.path_prompt.fail("{s}: {s}", .{ path, @errorName(err) });
+            return;
+        },
+    };
+    if (stat.kind == .directory) {
+        self.path_prompt.fail("{s} is a directory.", .{path});
+        return;
+    }
+    self.prompt = .replace;
+}
+
+fn writePath(self: *App) !void {
+    const path = try self.allocator.dupe(u8, self.path_prompt.path());
+    defer self.allocator.free(path);
+    switch (self.path_purpose) {
+        .new_file => {
+            const cwd = std.Io.Dir.cwd();
+            // NewFileDialog::accept creates the location.
+            if (std.fs.path.dirname(path)) |folder| {
+                cwd.createDirPath(self.io, folder) catch {
+                    self.path_prompt.fail("Could not create the target directory: {s}", .{folder});
+                    return;
+                };
+            }
+            const file = cwd.createFile(self.io, path, .{}) catch |err| {
+                self.path_prompt.fail("Could not create {s}: {s}", .{ path, @errorName(err) });
+                return;
+            };
+            file.close(self.io);
+            self.path_prompt.hide();
+            self.refreshTree();
+            try self.openFile(path);
+        },
+        .save_as => {
+            const editor = self.path_editor.?;
+            editor.saveAs(self.io, path) catch |err| {
+                switch (err) {
+                    error.FileNotFound => self.path_prompt.fail("The folder of {s} does not exist.", .{path}),
+                    else => self.path_prompt.fail("Saving {s} failed: {s}", .{ path, @errorName(err) }),
+                }
+                return;
+            };
+            self.path_prompt.hide();
+            self.output.print(.success, "Saved {s}", .{editor.displayName()});
+            self.refreshTree();
+            const then = self.path_then;
+            self.path_editor = null;
+            self.path_then = .none;
+            try self.continueAfterSave(editor, then);
+        },
+    }
+}
+
+/// LiteIDE's tree follows the file system; zedit's is read again after it
+/// creates a file.
+fn refreshTree(self: *App) void {
+    self.tree.refresh(self.io) catch |err| {
+        self.output.print(.err, "Refreshing the file tree failed: {s}", .{@errorName(err)});
+    };
 }
 
 fn openFile(self: *App, path: []const u8) !void {
@@ -576,11 +750,10 @@ fn openFile(self: *App, path: []const u8) !void {
     });
 }
 
+/// EditorManager::saveEditor saves only a modified file.
 fn save(self: *App) !void {
-    if (self.editor.path == null) {
-        self.output.print(.warning, "Nothing to save: open a file first.", .{});
-        return;
-    }
+    if (self.editor.path == null) return self.showSaveAs(self.editor, .none);
+    if (!self.editor.modified) return;
     try self.editor.save(self.io);
     self.output.print(.success, "Saved {s}", .{self.editor.displayName()});
 }
@@ -603,7 +776,7 @@ fn continueQuit(self: *App) void {
         if (editor.modified) {
             self.setCurrent(self.quit_next);
             self.focus = .editor;
-            self.prompt = .{ .editor = editor, .reason = .quit };
+            self.prompt = .{ .save_changes = .{ .editor = editor, .reason = .quit } };
             return;
         }
     }
@@ -790,6 +963,9 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     if (self.quick_open.visible) {
         self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
     }
+    if (self.path_prompt.visible) {
+        self.path_prompt.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
+    }
     if (self.prompt) |prompt| {
         try self.drawPrompt(win.child(.{ .x_off = tree_width, .y_off = 0, .width = editor_width, .height = editor_height }), prompt, arena);
     }
@@ -834,20 +1010,41 @@ fn drawTabs(self: *App, row: vaxis.Window, arena: Allocator) !void {
 }
 
 fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) !void {
-    const message = try text_layout.sanitize(arena, try std.fmt.allocPrint(arena, "Save changes to {s}?", .{prompt.editor.displayName()}));
-    const buttons = "[S]ave   [N]o   [C]ancel";
-    const width: u16 = @intCast(@min(@as(usize, area.width), @max(message.len, buttons.len) + 4));
-    if (width < 10 or area.height < 4) return;
+    var lines: [2][]const u8 = undefined;
+    var line_count: usize = 1;
+    var buttons: []const u8 = undefined;
+    switch (prompt) {
+        .save_changes => |question| {
+            lines[0] = try std.fmt.allocPrint(arena, "Save changes to {s}?", .{question.editor.displayName()});
+            buttons = "[S]ave   [N]o   [C]ancel";
+        },
+        .replace => {
+            lines[0] = try std.fmt.allocPrint(arena, "{s} already exists.", .{self.path_prompt.path()});
+            lines[1] = "Do you want to replace it?";
+            line_count = 2;
+            buttons = if (self.path_purpose == .new_file) "[Y]es   [N]o   [A]bort" else "[Y]es   [N]o";
+        },
+    }
+    var text_width: usize = buttons.len;
+    for (lines[0..line_count]) |*line| {
+        line.* = try text_layout.sanitize(arena, line.*);
+        text_width = @max(text_width, line.len);
+    }
+    const height: u16 = @intCast(line_count + 3);
+    const width: u16 = @intCast(@min(@as(usize, area.width), text_width + 4));
+    if (width < 10 or area.height < height) return;
     const box = area.child(.{
         .x_off = (area.width - width) / 2,
-        .y_off = (area.height - 4) / 2,
+        .y_off = (area.height - height) / 2,
         .width = width,
-        .height = 4,
+        .height = height,
         .border = .{ .where = .all, .style = self.theme.border_focused },
     });
     box.clear();
-    _ = box.printSegment(.{ .text = message }, .{ .col_offset = 1, .wrap = .none });
-    _ = box.printSegment(.{ .text = buttons, .style = .{ .bold = true } }, .{ .row_offset = 1, .col_offset = 1, .wrap = .none });
+    for (lines[0..line_count], 0..) |line, i| {
+        _ = box.printSegment(.{ .text = line }, .{ .row_offset = @intCast(i), .col_offset = 1, .wrap = .none });
+    }
+    _ = box.printSegment(.{ .text = buttons, .style = .{ .bold = true } }, .{ .row_offset = @intCast(line_count), .col_offset = 1, .wrap = .none });
 }
 
 fn panel(self: *App, parent: vaxis.Window, x: u16, y: u16, width: u16, height: u16, title: []const u8, owner: Focus) vaxis.Window {

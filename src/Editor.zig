@@ -151,6 +151,20 @@ pub fn save(self: *Editor, io: std.Io) !void {
     self.modified = false;
 }
 
+/// Writes the text to `path` and makes it the editor's file; the language
+/// follows the new name.
+pub fn saveAs(self: *Editor, io: std.Io, path: []const u8) !void {
+    const new_path = try self.allocator.dupe(u8, path);
+    errdefer self.allocator.free(new_path);
+    try file_save.save(io, self.allocator, new_path, self.rope);
+    if (self.path) |old_path| self.allocator.free(old_path);
+    self.path = new_path;
+    self.language = syntax.languageForPath(new_path);
+    self.line_states.clearRetainingCapacity();
+    self.undo.markSaved();
+    self.modified = false;
+}
+
 pub fn displayName(self: Editor) []const u8 {
     return self.path orelse "[new file]";
 }

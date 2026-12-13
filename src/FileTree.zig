@@ -3,7 +3,7 @@
 //! closes.
 //!
 //! `rows` points into the `children` lists of loaded directories. Those lists
-//! are filled once and never modified afterwards, so the pointers stay valid.
+//! change only in `refresh`, which rebuilds `rows` afterwards.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -181,6 +181,58 @@ pub fn handleKey(self: *FileTree, io: std.Io, key: Key) !Action {
     return .none;
 }
 
+/// Reads the loaded directories again, keeping expanded directories open
+/// and the selection on the same path if it still exists. Directories that
+/// can no longer be read are left empty.
+pub fn refresh(self: *FileTree, io: std.Io) !void {
+    const selected_path: ?[]u8 = if (self.rows.items.len == 0)
+        null
+    else
+        try self.allocator.dupe(u8, self.rows.items[self.selected].path);
+    defer if (selected_path) |path| self.allocator.free(path);
+    const selected_index = self.selected;
+    // The old nodes are freed below; nothing may point at them meanwhile.
+    self.rows.clearRetainingCapacity();
+
+    var old = self.root.children;
+    self.root.children = .empty;
+    defer {
+        for (old.items) |*child| child.deinit(self.allocator);
+        old.deinit(self.allocator);
+    }
+    try self.reload(io, &self.root, old.items);
+    try self.rebuildRows();
+
+    self.selected = @min(selected_index, self.rows.items.len -| 1);
+    if (selected_path) |path| {
+        for (self.rows.items, 0..) |node, i| {
+            if (std.mem.eql(u8, node.path, path)) {
+                self.selected = i;
+                break;
+            }
+        }
+    }
+}
+
+/// Loads `node`'s children again; `previous` are the ones it had, whose
+/// state carries over by name.
+fn reload(self: *FileTree, io: std.Io, node: *Node, previous: []const Node) Allocator.Error!void {
+    node.loaded = true;
+    self.loadChildren(io, node) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    for (node.children.items) |*child| {
+        if (child.kind != .directory) continue;
+        for (previous) |old| {
+            if (old.kind != .directory or !std.mem.eql(u8, old.name, child.name)) continue;
+            if (old.loaded) try self.reload(io, child, old.children.items);
+            child.expanded = old.expanded;
+            break;
+        }
+    }
+}
+
 fn setExpanded(self: *FileTree, io: std.Io, node: *Node, expanded: bool) !void {
     if (expanded and !node.loaded) try self.loadChildren(io, node);
     node.expanded = expanded;
@@ -239,4 +291,49 @@ pub fn draw(self: *FileTree, win: vaxis.Window, theme: Theme, focused: bool) voi
             .wrap = .none,
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn rowPaths(tree: *FileTree, root: []const u8, out: *std.ArrayList(u8)) !void {
+    out.clearRetainingCapacity();
+    for (tree.rows.items) |node| {
+        try out.appendSlice(testing.allocator, node.path[root.len + 1 ..]);
+        try out.append(testing.allocator, if (node.expanded) '+' else ' ');
+    }
+}
+
+test "refresh keeps expanded directories and the selection" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDirPath(io, "a/b");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/x.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "m.zig", .data = "" });
+
+    const root = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer testing.allocator.free(root);
+    var tree = try FileTree.init(testing.allocator, io, root);
+    defer tree.deinit();
+    var paths: std.ArrayList(u8) = .empty;
+    defer paths.deinit(testing.allocator);
+
+    _ = try tree.handleKey(io, .{ .codepoint = Key.enter }); // a
+    _ = try tree.handleKey(io, .{ .codepoint = Key.down });
+    _ = try tree.handleKey(io, .{ .codepoint = Key.enter }); // a/b
+    _ = try tree.handleKey(io, .{ .codepoint = Key.down });
+    _ = try tree.handleKey(io, .{ .codepoint = Key.down }); // m.zig
+    try rowPaths(&tree, root, &paths);
+    try testing.expectEqualStrings("a+a/b+a/b/x.zig m.zig ", paths.items);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/b/new.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.zig", .data = "" });
+    try tree.refresh(io);
+    try rowPaths(&tree, root, &paths);
+    try testing.expectEqualStrings("a+a/b+a/b/new.zig a/b/x.zig c.zig m.zig ", paths.items);
+    try testing.expectEqualStrings("m.zig", tree.rows.items[tree.selected].name);
 }
