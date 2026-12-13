@@ -11,6 +11,7 @@ const text_layout = @import("text_layout.zig");
 const file_save = @import("file_save.zig");
 const Theme = @import("theme.zig").Theme;
 const syntax = @import("syntax.zig");
+const Clipboard = @import("Clipboard.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -63,6 +64,11 @@ row: usize = 0,
 col: usize = 0,
 /// Screen column to keep when moving vertically through shorter lines.
 goal_column: ?usize = null,
+/// The selection runs from here to the cursor; null or equal to the cursor
+/// means nothing is selected.
+anchor: ?Pos = null,
+/// Shared with the other panels; null in tests that do not need it.
+clipboard: ?*Clipboard = null,
 
 scroll_row: usize = 0,
 scroll_column: usize = 0,
@@ -123,6 +129,7 @@ pub fn open(self: *Editor, io: std.Io, path: []const u8) !void {
     self.line_states.clearRetainingCapacity();
     self.row = 0;
     self.col = 0;
+    self.anchor = null;
     self.goal_column = null;
     self.scroll_row = 0;
     self.scroll_column = 0;
@@ -173,61 +180,151 @@ fn detectIndent(rope: Rope, path: []const u8) Indent {
 }
 
 /// Keys and their behavior follow LiteIDE's LiteEditorWidgetBase
-/// (keyPressEvent) and the line actions it registers in liteeditor.cpp.
+/// (keyPressEvent), the line actions it registers in liteeditor.cpp, and the
+/// QPlainTextEdit defaults it inherits.
 pub fn handleKey(self: *Editor, key: Key) !void {
+    const left_keys = [_]u21{ Key.left, Key.kp_left };
+    const right_keys = [_]u21{ Key.right, Key.kp_right };
     const up_keys = [_]u21{ Key.up, Key.kp_up };
     const down_keys = [_]u21{ Key.down, Key.kp_down };
+    const page_up_keys = [_]u21{ Key.page_up, Key.kp_page_up };
+    const page_down_keys = [_]u21{ Key.page_down, Key.kp_page_down };
+    const home_keys = [_]u21{ Key.home, Key.kp_home };
+    const end_keys = [_]u21{ Key.end, Key.kp_end };
     const enter_keys = [_]u21{ Key.enter, Key.kp_enter };
+    const insert_keys = [_]u21{ Key.insert, Key.kp_insert };
+    const delete_keys = [_]u21{ Key.delete, Key.kp_delete };
+    const none: Key.Modifiers = .{};
+    const shift: Key.Modifiers = .{ .shift = true };
     const ctrl: Key.Modifiers = .{ .ctrl = true };
     const ctrl_shift: Key.Modifiers = .{ .ctrl = true, .shift = true };
     const ctrl_alt: Key.Modifiers = .{ .ctrl = true, .alt = true };
 
     if (key.matchesAny(&up_keys, ctrl)) return self.scrollBy(-1);
     if (key.matchesAny(&down_keys, ctrl)) return self.scrollBy(1);
-    if (key.matchesAny(&.{ Key.page_up, Key.kp_page_up }, ctrl)) return self.scrollBy(-@as(isize, @intCast(self.view_height)));
-    if (key.matchesAny(&.{ Key.page_down, Key.kp_page_down }, ctrl)) return self.scrollBy(@intCast(self.view_height));
+    if (key.matchesAny(&page_up_keys, ctrl)) return self.scrollBy(-@as(isize, @intCast(self.view_height)));
+    if (key.matchesAny(&page_down_keys, ctrl)) return self.scrollBy(@intCast(self.view_height));
     self.follow_cursor = true;
 
-    if (key.matchesAny(&up_keys, ctrl_shift)) return self.moveLine(.up);
-    if (key.matchesAny(&down_keys, ctrl_shift)) return self.moveLine(.down);
-    if (key.matchesAny(&up_keys, ctrl_alt)) return self.copyLine(.up);
-    if (key.matchesAny(&down_keys, ctrl_alt)) return self.copyLine(.down);
+    if (key.matches('c', ctrl)) return self.copy();
+    if (key.matches('x', ctrl)) return self.cut();
+    if (key.matches('v', ctrl) or key.matchesAny(&insert_keys, shift)) return self.pasteClipboard();
+    if (key.matchesAny(&insert_keys, ctrl)) return self.copyLineToClipboard();
+    if (key.matchesAny(&delete_keys, shift)) return self.cutLine();
+    if (key.matches('a', ctrl)) return self.selectAll();
+
+    if (key.matchesAny(&up_keys, ctrl_shift)) return self.moveLines(.up);
+    if (key.matchesAny(&down_keys, ctrl_shift)) return self.moveLines(.down);
+    if (key.matchesAny(&up_keys, ctrl_alt)) return self.copyLines(.up);
+    if (key.matchesAny(&down_keys, ctrl_alt)) return self.copyLines(.down);
     if (key.matches('k', ctrl_shift)) return self.deleteLine();
-    if (key.matches('d', ctrl_shift)) return self.duplicateLine();
+    if (key.matches('d', ctrl_shift)) return self.duplicate();
     if (key.matches('j', ctrl)) return self.joinLines();
     if (key.matches('e', ctrl)) return self.gotoMatchBrace();
     // Legacy terminals send Ctrl+/ as 0x1f.
-    if (key.matches('/', ctrl) or (key.codepoint == 0x1f and key.mods.eql(.{}))) return self.toggleComment();
+    if (key.matches('/', ctrl) or (key.codepoint == 0x1f and key.mods.eql(none))) return self.toggleComment();
     if (key.matchesAny(&enter_keys, ctrl)) return self.insertLineAfter();
     if (key.matchesAny(&enter_keys, ctrl_shift)) return self.insertLineBefore();
+    if (key.matches(Key.backspace, ctrl)) return self.deleteWordBackward();
+    if (key.matchesAny(&delete_keys, ctrl)) return self.deleteWordForward();
 
-    if (key.matchesAny(&.{ Key.left, Key.kp_left }, .{})) return self.moveLeft();
-    if (key.matchesAny(&.{ Key.right, Key.kp_right }, .{})) return self.moveRight();
-    if (key.matchesAny(&up_keys, .{})) return self.moveUp(1);
-    if (key.matchesAny(&down_keys, .{})) return self.moveDown(1);
-    if (key.matchesAny(&.{ Key.page_up, Key.kp_page_up }, .{})) return self.moveUp(self.view_height);
-    if (key.matchesAny(&.{ Key.page_down, Key.kp_page_down }, .{})) return self.moveDown(self.view_height);
-    if (key.matchesAny(&.{ Key.home, Key.kp_home }, .{})) return self.moveHome();
-    if (key.matchesAny(&.{ Key.end, Key.kp_end }, .{})) return self.moveToLineEnd();
+    // Movement; with Shift it extends the selection.
+    if (moveModifier(key, &left_keys, none)) |extend| {
+        if (!extend and self.collapseSelection(.start)) return;
+        self.beginMove(extend);
+        return self.moveLeft();
+    }
+    if (moveModifier(key, &right_keys, none)) |extend| {
+        if (!extend and self.collapseSelection(.end)) return;
+        self.beginMove(extend);
+        return self.moveRight();
+    }
+    if (moveModifier(key, &left_keys, ctrl)) |extend| {
+        self.beginMove(extend);
+        return self.moveWordLeft();
+    }
+    if (moveModifier(key, &right_keys, ctrl)) |extend| {
+        self.beginMove(extend);
+        return self.moveWordRight();
+    }
+    if (moveModifier(key, &up_keys, none)) |extend| {
+        self.beginMove(extend);
+        return self.moveUp(1);
+    }
+    if (moveModifier(key, &down_keys, none)) |extend| {
+        self.beginMove(extend);
+        return self.moveDown(1);
+    }
+    if (moveModifier(key, &page_up_keys, none)) |extend| {
+        self.beginMove(extend);
+        return self.moveUp(self.view_height);
+    }
+    if (moveModifier(key, &page_down_keys, none)) |extend| {
+        self.beginMove(extend);
+        return self.moveDown(self.view_height);
+    }
+    if (moveModifier(key, &home_keys, none)) |extend| {
+        self.beginMove(extend);
+        return self.moveHome();
+    }
+    if (moveModifier(key, &end_keys, none)) |extend| {
+        self.beginMove(extend);
+        return self.moveToLineEnd();
+    }
+    if (moveModifier(key, &home_keys, ctrl)) |extend| {
+        self.beginMove(extend);
+        return self.setCursor(0);
+    }
+    if (moveModifier(key, &end_keys, ctrl)) |extend| {
+        self.beginMove(extend);
+        return self.setCursor(self.rope.len());
+    }
 
-    if (key.matchesAny(&enter_keys, .{}) or key.matchesAny(&enter_keys, .{ .shift = true })) {
+    if (key.matchesAny(&enter_keys, none) or key.matchesAny(&enter_keys, shift)) {
+        _ = try self.deleteSelection();
         return self.insertNewline();
     }
-    if (key.matches(Key.backspace, .{})) {
+    if (key.matches(Key.backspace, none)) {
+        if (try self.deleteSelection()) return;
         // LiteIDE unindents when the character before the cursor is a space.
         if (self.col > 0 and (try self.loadLine(self.row))[self.col - 1] == ' ') return self.unindent();
         return self.deleteBackward();
     }
-    if (key.matches(Key.backspace, .{ .shift = true })) return self.deleteBackward();
-    if (key.matchesAny(&.{ Key.delete, Key.kp_delete }, .{})) return self.deleteForward();
-    if (key.matches(Key.tab, .{})) return self.insertIndent();
-    if (key.matches(Key.tab, .{ .shift = true })) return self.unindent();
+    if (key.matches(Key.backspace, shift)) {
+        if (try self.deleteSelection()) return;
+        return self.deleteBackward();
+    }
+    if (key.matchesAny(&delete_keys, none)) {
+        if (try self.deleteSelection()) return;
+        return self.deleteForward();
+    }
+    if (key.matches(Key.tab, none)) {
+        if (self.selection() != null) return self.indentSelection(true);
+        return self.insertIndent();
+    }
+    if (key.matches(Key.tab, shift)) {
+        if (self.selection() != null) return self.indentSelection(false);
+        return self.unindent();
+    }
 
     if (key.text) |text| {
         // Ctrl+Alt with text is AltGr on some systems, so it types.
         const shortcut = key.mods.ctrl != key.mods.alt;
-        if (!shortcut and isPrintable(text)) return self.insertText(text);
+        if (!shortcut and isPrintable(text)) {
+            _ = try self.deleteSelection();
+            return self.insertText(text);
+        }
     }
+}
+
+/// For a movement key: false if pressed with `base` modifiers, true if with
+/// `base` plus Shift (extend the selection), null otherwise.
+fn moveModifier(key: Key, codepoints: []const u21, base: Key.Modifiers) ?bool {
+    if (key.matchesAny(codepoints, base)) return false;
+    var extended = base;
+    extended.shift = true;
+    if (key.matchesAny(codepoints, extended)) return true;
+    return null;
 }
 
 fn isPrintable(text: []const u8) bool {
@@ -237,8 +334,8 @@ fn isPrintable(text: []const u8) bool {
     return text.len > 0;
 }
 
-/// Inserts pasted text at the cursor exactly as given, apart from converting
-/// its line endings to the buffer's.
+/// Replaces the selection, if any, with pasted text, exactly as given apart
+/// from converting its line endings to the buffer's.
 pub fn paste(self: *Editor, text: []const u8) !void {
     var normalized: std.ArrayList(u8) = .empty;
     defer normalized.deinit(self.allocator);
@@ -255,24 +352,19 @@ pub fn paste(self: *Editor, text: []const u8) !void {
     }
     if (normalized.items.len == 0) return;
     self.follow_cursor = true;
+    _ = try self.deleteSelection();
 
-    try self.insertAt(self.row, self.cursorOffset(), normalized.items);
-
-    const inserted = normalized.items;
-    if (std.mem.lastIndexOfScalar(u8, inserted, '\n')) |last_newline| {
-        self.row += std.mem.countScalar(u8, inserted, '\n');
-        self.col = inserted.len - last_newline - 1;
-    } else {
-        self.col += inserted.len;
-    }
-    self.modified = true;
-    self.goal_column = null;
+    const offset = self.cursorOffset();
+    try self.insertAt(offset, normalized.items);
+    self.setCursor(offset + normalized.items.len);
+    self.markModified();
 }
 
 /// Moves the cursor to a 0-based line and byte column, clamped to the text
 /// and snapped to the start of the unit containing the column, and scrolls so
 /// the line is in the middle of the view.
 pub fn goTo(self: *Editor, row: usize, byte_column: usize) !void {
+    self.anchor = null;
     self.row = @min(row, self.rope.lineCount() - 1);
     const line = try self.loadLine(self.row);
     self.col = if (byte_column >= line.len) line.len else text_layout.prevBoundary(line, byte_column + 1);
@@ -280,6 +372,139 @@ pub fn goTo(self: *Editor, row: usize, byte_column: usize) !void {
     self.scroll_row = self.row -| self.view_height / 2;
     self.follow_cursor = true;
 }
+
+// ---------------------------------------------------------------------------
+// Positions and the selection
+// ---------------------------------------------------------------------------
+
+pub const Pos = struct { row: usize, col: usize };
+pub const Range = struct { start: usize, end: usize };
+
+fn cursorPos(self: Editor) Pos {
+    return .{ .row = self.row, .col = self.col };
+}
+
+fn offsetOf(self: Editor, pos: Pos) usize {
+    return self.rope.lineStart(pos.row) + pos.col;
+}
+
+/// The position of byte `offset`; an offset between '\r' and '\n' maps to
+/// the end of the line's content.
+fn posOf(self: Editor, offset: usize) Pos {
+    const row = self.rope.lineOf(offset);
+    return .{ .row = row, .col = @min(offset - self.rope.lineStart(row), self.contentLength(row)) };
+}
+
+fn setCursor(self: *Editor, offset: usize) void {
+    const pos = self.posOf(offset);
+    self.row = pos.row;
+    self.col = pos.col;
+    self.goal_column = null;
+}
+
+/// The selected bytes, or null when nothing is selected.
+pub fn selection(self: Editor) ?Range {
+    const anchor = self.anchor orelse return null;
+    const a = self.offsetOf(anchor);
+    const c = self.cursorOffset();
+    if (a == c) return null;
+    return .{ .start = @min(a, c), .end = @max(a, c) };
+}
+
+fn beginMove(self: *Editor, extend: bool) void {
+    if (extend) {
+        if (self.anchor == null) self.anchor = self.cursorPos();
+    } else {
+        self.anchor = null;
+    }
+}
+
+/// Left or Right without Shift on a selection only moves the cursor to the
+/// selection's start or end, as in QTextCursor.
+fn collapseSelection(self: *Editor, side: enum { start, end }) bool {
+    const range = self.selection() orelse return false;
+    self.anchor = null;
+    self.setCursor(if (side == .start) range.start else range.end);
+    return true;
+}
+
+fn selectAll(self: *Editor) void {
+    self.anchor = .{ .row = 0, .col = 0 };
+    self.setCursor(self.rope.len());
+}
+
+/// Deletes the selection; returns false (and drops the anchor) when there is
+/// none.
+fn deleteSelection(self: *Editor) !bool {
+    const range = self.selection() orelse {
+        self.anchor = null;
+        return false;
+    };
+    try self.deleteRange(range.start, range.end);
+    self.anchor = null;
+    self.setCursor(range.start);
+    self.markModified();
+    return true;
+}
+
+/// Cursor and anchor offsets carried through a sequence of edits, adjusted
+/// the way QTextCursor adjusts them.
+const Tracked = struct {
+    cursor: usize,
+    anchor: usize,
+
+    fn inserted(t: *Tracked, at: usize, n: usize) void {
+        if (t.cursor > at or (t.cursor == at and t.anchor >= t.cursor)) t.cursor += n;
+        if (t.anchor >= at) t.anchor += n;
+    }
+
+    fn removed(t: *Tracked, at: usize, n: usize) void {
+        inline for (.{ &t.cursor, &t.anchor }) |x| {
+            if (x.* > at) x.* = if (x.* < at + n) at else x.* - n;
+        }
+    }
+};
+
+fn track(self: Editor) Tracked {
+    const cursor = self.cursorOffset();
+    return .{ .cursor = cursor, .anchor = if (self.anchor) |a| self.offsetOf(a) else cursor };
+}
+
+fn trackedInsert(self: *Editor, t: *Tracked, at: usize, text: []const u8) !void {
+    try self.insertAt(at, text);
+    t.inserted(at, text.len);
+}
+
+fn trackedDelete(self: *Editor, t: *Tracked, start: usize, end: usize) !void {
+    try self.deleteRange(start, end);
+    t.removed(start, end - start);
+}
+
+/// Places the cursor and the anchor (if `keep_selection`) from `t`.
+fn finishTracked(self: *Editor, t: Tracked, keep_selection: bool) void {
+    self.setCursor(t.cursor);
+    self.anchor = if (keep_selection and t.anchor != t.cursor) self.posOf(t.anchor) else null;
+}
+
+/// Selects `start..end` with the cursor at `cursor_at`.
+fn select(self: *Editor, anchor_at: usize, cursor_at: usize) void {
+    self.setCursor(cursor_at);
+    self.anchor = if (anchor_at != cursor_at) self.posOf(anchor_at) else null;
+}
+
+/// The whole lines the selection touches (or the cursor line): a selection
+/// ending at the start of a line does not include that line.
+fn selectedRows(self: Editor) struct { first: usize, last: usize } {
+    const range = self.selection() orelse return .{ .first = self.row, .last = self.row };
+    const first = self.rope.lineOf(range.start);
+    var last = self.rope.lineOf(range.end);
+    if (last > first and range.end == self.rope.lineStart(last)) last -= 1;
+    return .{ .first = first, .last = last };
+}
+
+// ---------------------------------------------------------------------------
+// Movement
+// ---------------------------------------------------------------------------
 
 fn moveLeft(self: *Editor) !void {
     if (self.col > 0) {
@@ -303,6 +528,54 @@ fn moveRight(self: *Editor) !void {
     self.goal_column = null;
 }
 
+/// Qt's word boundaries (QTextLayout::nextCursorPosition with SkipWords): a
+/// run of word characters or of separators, then any whitespace. At the end
+/// of a line it moves to the start of the next.
+fn wordRight(line: []const u8, col: usize) usize {
+    var i = col;
+    if (i < line.len and isWordSeparator(line[i])) {
+        while (i < line.len and isWordSeparator(line[i])) i += 1;
+    } else {
+        while (i < line.len and !isBlank(line[i]) and !isWordSeparator(line[i])) i += 1;
+    }
+    while (i < line.len and isBlank(line[i])) i += 1;
+    return i;
+}
+
+/// QTextLayout::previousCursorPosition with SkipWords.
+fn wordLeft(line: []const u8, col: usize) usize {
+    var i = col;
+    while (i > 0 and isBlank(line[i - 1])) i -= 1;
+    if (i > 0 and isWordSeparator(line[i - 1])) {
+        while (i > 0 and isWordSeparator(line[i - 1])) i -= 1;
+    } else {
+        while (i > 0 and !isBlank(line[i - 1]) and !isWordSeparator(line[i - 1])) i -= 1;
+    }
+    return i;
+}
+
+/// QTextEngine::atWordSeparator.
+fn isWordSeparator(c: u8) bool {
+    return std.mem.indexOfScalar(u8, ".,?!@#$:;-<>[](){}=/+%&^*'\"`~|\\", c) != null;
+}
+
+fn isBlank(c: u8) bool {
+    return c == ' ' or c == '\t';
+}
+
+fn moveWordRight(self: *Editor) !void {
+    const line = try self.loadLine(self.row);
+    if (self.col >= line.len) return self.moveRight();
+    self.col = wordRight(line, self.col);
+    self.goal_column = null;
+}
+
+fn moveWordLeft(self: *Editor) !void {
+    if (self.col == 0) return self.moveLeft();
+    self.col = wordLeft(try self.loadLine(self.row), self.col);
+    self.goal_column = null;
+}
+
 fn moveUp(self: *Editor, lines: usize) !void {
     try self.moveToRow(self.row -| lines);
 }
@@ -318,18 +591,18 @@ fn moveToRow(self: *Editor, new_row: usize) !void {
     self.col = text_layout.indexAtColumn(line, self.goal_column.?, self.width_method);
 }
 
-fn moveToLineStart(self: *Editor) void {
-    self.col = 0;
-    self.goal_column = null;
-}
-
 /// LiteIDE's handleHomeKey: to the first non-blank character, or to the start
 /// of the line when the cursor is already there or inside the indentation.
 fn moveHome(self: *Editor) !void {
     const line = try self.loadLine(self.row);
     var first: usize = 0;
-    while (first < line.len and (line[first] == ' ' or line[first] == '\t')) first += 1;
+    while (first < line.len and isBlank(line[first])) first += 1;
     self.col = if (self.col > 0 and self.col <= first) 0 else first;
+    self.goal_column = null;
+}
+
+fn moveToLineEnd(self: *Editor) void {
+    self.col = self.contentLength(self.row);
     self.goal_column = null;
 }
 
@@ -340,20 +613,19 @@ fn scrollBy(self: *Editor, delta: isize) void {
     self.follow_cursor = false;
 }
 
-fn moveToLineEnd(self: *Editor) void {
-    self.col = self.contentLength(self.row);
-    self.goal_column = null;
-}
+// ---------------------------------------------------------------------------
+// Editing
+// ---------------------------------------------------------------------------
 
-/// Inserts text without line breaks at the cursor.
-/// All text changes go through `insertAt` and `deleteRange`; `row` is the
-/// line containing `offset` / `start`.
-fn insertAt(self: *Editor, row: usize, offset: usize, text: []const u8) !void {
+/// All text changes go through `insertAt` and `deleteRange`.
+fn insertAt(self: *Editor, offset: usize, text: []const u8) !void {
+    const row = self.rope.lineOf(offset);
     try self.rope.insert(offset, text);
     self.invalidateHighlight(row);
 }
 
-fn deleteRange(self: *Editor, row: usize, start: usize, end: usize) !void {
+fn deleteRange(self: *Editor, start: usize, end: usize) !void {
+    const row = self.rope.lineOf(start);
     try self.rope.delete(start, end);
     self.invalidateHighlight(row);
 }
@@ -362,11 +634,16 @@ fn invalidateHighlight(self: *Editor, row: usize) void {
     self.line_states.shrinkRetainingCapacity(@min(self.line_states.items.len, row));
 }
 
-fn insertText(self: *Editor, text: []const u8) !void {
-    try self.insertAt(self.row, self.cursorOffset(), text);
-    self.col += text.len;
+fn markModified(self: *Editor) void {
     self.modified = true;
     self.goal_column = null;
+}
+
+/// Inserts text without line breaks at the cursor.
+fn insertText(self: *Editor, text: []const u8) !void {
+    try self.insertAt(self.cursorOffset(), text);
+    self.col += text.len;
+    self.markModified();
 }
 
 /// LiteIDE's tabText(n): n tabs, or n * tab_width spaces.
@@ -377,33 +654,77 @@ fn appendTabText(self: *Editor, out: *std.ArrayList(u8), n: usize) !void {
     }
 }
 
+fn tabText(self: *Editor) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try self.appendTabText(&text, 1);
+    return text.toOwnedSlice(self.allocator);
+}
+
 /// Tab inserts one indentation unit at the cursor, wherever it is.
 fn insertIndent(self: *Editor) !void {
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(self.allocator);
-    try self.appendTabText(&text, 1);
-    try self.insertText(text.items);
+    const text = try self.tabText();
+    defer self.allocator.free(text);
+    try self.insertText(text);
+}
+
+/// How many bytes LiteIDE's unindent removes from `before` (the text before
+/// the cursor, or a line for block unindent read from its start): a tab, a
+/// full unit of spaces, or one space.
+fn unindentWidth(self: Editor, text: []const u8, from_end: bool) usize {
+    if (text.len == 0) return 0;
+    const tab_width = text_layout.tab_width;
+    const edge = if (from_end) text[text.len - 1] else text[0];
+    if (edge == '\t') return 1;
+    if (self.indent == .spaces and text.len >= tab_width) {
+        const unit = if (from_end) text[text.len - tab_width ..] else text[0..tab_width];
+        if (std.mem.allEqual(u8, unit, ' ')) return tab_width;
+    }
+    return if (edge == ' ') 1 else 0;
 }
 
 /// LiteIDE's indentCursor(false), used by Shift+Tab and by Backspace after a
-/// space: removes a tab, a full indentation unit of spaces, or one space.
+/// space.
 fn unindent(self: *Editor) !void {
-    if (self.col == 0) return;
     const line = try self.loadLine(self.row);
-    const before = line[0..self.col];
-    const tab_width = text_layout.tab_width;
-    const count: usize = if (before[before.len - 1] == '\t')
-        1
-    else if (self.indent == .spaces and before.len >= tab_width and
-        std.mem.allEqual(u8, before[before.len - tab_width ..], ' '))
-        tab_width
-    else if (before[before.len - 1] == ' ')
-        1
-    else
-        return;
+    const count = self.unindentWidth(line[0..self.col], true);
+    if (count == 0) return;
     const line_start = self.rope.lineStart(self.row);
-    try self.deleteRange(self.row, line_start + self.col - count, line_start + self.col);
+    try self.deleteRange(line_start + self.col - count, line_start + self.col);
     self.col -= count;
+    self.markModified();
+}
+
+/// LiteIDE's indentText with a selection. A selection inside one line that
+/// does not start at the line start is replaced (Tab) or deleted (Shift+Tab);
+/// otherwise every selected line is indented or unindented at its start.
+fn indentSelection(self: *Editor, indent: bool) !void {
+    const range = self.selection().?;
+    const rows = self.selectedRows();
+    if (rows.first == rows.last and range.start != self.rope.lineStart(rows.first)) {
+        _ = try self.deleteSelection();
+        if (indent) try self.insertIndent();
+        return;
+    }
+
+    const reset_start = indent and range.start == self.rope.lineStart(rows.first);
+    const cursor_at_start = self.cursorOffset() == range.start;
+    var t = self.track();
+    const tab = try self.tabText();
+    defer self.allocator.free(tab);
+    for (rows.first..rows.last + 1) |row| {
+        const start = self.rope.lineStart(row);
+        if (indent) {
+            try self.trackedInsert(&t, start, tab);
+        } else {
+            const count = self.unindentWidth(try self.loadLine(row), false);
+            if (count > 0) try self.trackedDelete(&t, start, start + count);
+        }
+    }
+    if (reset_start) {
+        // Keep the new indentation of the first line inside the selection.
+        if (cursor_at_start) t.cursor = range.start else t.anchor = range.start;
+    }
+    self.finishTracked(t, true);
     self.markModified();
 }
 
@@ -448,26 +769,26 @@ fn insertNewline(self: *Editor) !void {
     defer text.deinit(self.allocator);
     try text.appendSlice(self.allocator, eol);
     try text.appendSlice(self.allocator, indent.items);
+    var col: usize = undefined;
     if (split_pair) {
         try self.appendTabText(&text, 1);
-        const col = text.items.len - eol.len;
+        col = text.items.len - eol.len;
         try text.appendSlice(self.allocator, eol);
         try text.appendSlice(self.allocator, indent.items);
-        try self.insertAt(self.row, self.cursorOffset(), text.items);
-        self.row += 1;
-        self.col = col;
     } else {
         try text.appendSlice(self.allocator, extra.items);
-        try self.insertAt(self.row, self.cursorOffset(), text.items);
-        self.row += 1;
-        self.col = text.items.len - eol.len;
+        col = text.items.len - eol.len;
     }
+    try self.insertAt(self.cursorOffset(), text.items);
+    self.row += 1;
+    self.col = col;
     self.markModified();
 }
 
 /// Ctrl+Enter: a new line after the current one, indented as by Enter at the
 /// end of the line.
 fn insertLineAfter(self: *Editor) !void {
+    self.anchor = null;
     self.col = self.contentLength(self.row);
     try self.insertNewline();
 }
@@ -476,19 +797,161 @@ fn insertLineAfter(self: *Editor) !void {
 /// pressing Enter at the end of the previous line; on the first line that
 /// would insert after it, so an empty first line is inserted instead.
 fn insertLineBefore(self: *Editor) !void {
+    self.anchor = null;
     if (self.row > 0) {
         self.row -= 1;
         self.col = self.contentLength(self.row);
         return self.insertNewline();
     }
-    try self.insertAt(0, 0, self.line_ending.bytes());
+    try self.insertAt(0, self.line_ending.bytes());
     self.col = 0;
     self.markModified();
 }
 
-fn markModified(self: *Editor) void {
-    self.modified = true;
-    self.goal_column = null;
+fn deleteBackward(self: *Editor) !void {
+    const line_start = self.rope.lineStart(self.row);
+    if (self.col > 0) {
+        const line = try self.loadLine(self.row);
+        const unit_start = text_layout.prevBoundary(line, self.col);
+        try self.deleteRange(line_start + unit_start, line_start + self.col);
+        self.col = unit_start;
+    } else if (self.row > 0) {
+        // Join with the previous line by deleting its line ending.
+        const previous_length = self.contentLength(self.row - 1);
+        try self.deleteRange(self.contentEnd(self.row - 1), line_start);
+        self.row -= 1;
+        self.col = previous_length;
+    } else {
+        return;
+    }
+    self.markModified();
+}
+
+fn deleteForward(self: *Editor) !void {
+    const offset = self.cursorOffset();
+    if (self.col < self.contentLength(self.row)) {
+        const line = try self.loadLine(self.row);
+        const unit_end = text_layout.nextBoundary(line, self.col);
+        try self.deleteRange(offset, offset + (unit_end - self.col));
+    } else if (self.row + 1 < self.rope.lineCount()) {
+        // Join with the next line by deleting this line's ending.
+        try self.deleteRange(offset, self.rope.lineStart(self.row + 1));
+    } else {
+        return;
+    }
+    self.markModified();
+}
+
+/// Ctrl+Backspace. LiteIDE deletes back to the previous word start, but
+/// when whitespace precedes the cursor only that whitespace.
+fn deleteWordBackward(self: *Editor) !void {
+    if (try self.deleteSelection()) return;
+    if (self.col == 0) return self.deleteBackward();
+    const line = try self.loadLine(self.row);
+    const target = wordLeft(line, self.col);
+    var trail: usize = 0;
+    while (self.col - trail > target and std.ascii.isWhitespace(line[self.col - trail - 1])) trail += 1;
+    const start = if (trail > 0) self.col - trail else target;
+    const line_start = self.rope.lineStart(self.row);
+    try self.deleteRange(line_start + start, line_start + self.col);
+    self.col = start;
+    self.markModified();
+}
+
+/// Ctrl+Delete: deletes to the next word start.
+fn deleteWordForward(self: *Editor) !void {
+    if (try self.deleteSelection()) return;
+    const line = try self.loadLine(self.row);
+    if (self.col >= line.len) return self.deleteForward();
+    const end = wordRight(line, self.col);
+    const line_start = self.rope.lineStart(self.row);
+    try self.deleteRange(line_start + self.col, line_start + end);
+    self.markModified();
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard
+// ---------------------------------------------------------------------------
+
+fn copy(self: *Editor) !void {
+    const range = self.selection() orelse return;
+    const clipboard = self.clipboard orelse return;
+    try clipboard.setFromRope(self.rope, range.start, range.end);
+}
+
+fn cut(self: *Editor) !void {
+    if (self.selection() == null) return;
+    try self.copy();
+    _ = try self.deleteSelection();
+}
+
+fn pasteClipboard(self: *Editor) !void {
+    const clipboard = self.clipboard orelse return;
+    try self.paste(clipboard.text.items);
+}
+
+/// LiteIDE's maybeSelectLine without a selection: the cursor line with its
+/// line ending, or on the last line, with the preceding line ending.
+fn lineRange(self: Editor) Range {
+    if (self.row + 1 < self.rope.lineCount()) {
+        return .{ .start = self.rope.lineStart(self.row), .end = self.rope.lineStart(self.row + 1) };
+    }
+    const start = if (self.row > 0) self.contentEnd(self.row - 1) else 0;
+    return .{ .start = start, .end = self.rope.len() };
+}
+
+/// Ctrl+Ins: copies the selection, or the cursor line; nothing moves.
+fn copyLineToClipboard(self: *Editor) !void {
+    const range = self.selection() orelse self.lineRange();
+    const clipboard = self.clipboard orelse return;
+    try clipboard.setFromRope(self.rope, range.start, range.end);
+}
+
+/// Shift+Del: cuts the selection, or the cursor line.
+fn cutLine(self: *Editor) !void {
+    const range = self.selection() orelse self.lineRange();
+    if (range.start == range.end) return;
+    if (self.clipboard) |clipboard| try clipboard.setFromRope(self.rope, range.start, range.end);
+    try self.deleteRange(range.start, range.end);
+    self.anchor = null;
+    self.setCursor(range.start);
+    self.markModified();
+}
+
+// ---------------------------------------------------------------------------
+// Line commands
+// ---------------------------------------------------------------------------
+
+/// Ctrl+Shift+K: deletes the selection, or the cursor line (see `lineRange`).
+fn deleteLine(self: *Editor) !void {
+    const range = self.selection() orelse self.lineRange();
+    if (range.start == range.end) return;
+    try self.deleteRange(range.start, range.end);
+    self.anchor = null;
+    self.setCursor(range.start);
+    self.markModified();
+}
+
+/// Ctrl+Shift+D: inserts a copy of the selection after it and keeps the
+/// original selected; without a selection, copies the line below it and moves
+/// the cursor to the copy at the same column.
+fn duplicate(self: *Editor) !void {
+    if (self.selection()) |range| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.allocator);
+        try self.rope.appendRange(self.allocator, range.start, range.end, &text);
+        try self.insertAt(range.end, text.items);
+        self.select(range.start, range.end);
+        self.markModified();
+        return;
+    }
+    const content = try self.dupeLine(self.row);
+    defer self.allocator.free(content);
+    const text = try std.mem.concat(self.allocator, u8, &.{ self.line_ending.bytes(), content });
+    defer self.allocator.free(text);
+    try self.insertAt(self.contentEnd(self.row), text);
+    self.row += 1;
+    self.markModified();
 }
 
 /// A copy of line `row` without its line ending; the caller frees it.
@@ -496,137 +959,229 @@ fn dupeLine(self: *Editor, row: usize) ![]u8 {
     return self.allocator.dupe(u8, try self.loadLine(row));
 }
 
-/// Ctrl+Shift+K. The line and its line ending are removed; on the last line
-/// the preceding line ending goes instead and the cursor ends there.
-fn deleteLine(self: *Editor) !void {
-    if (self.row + 1 < self.rope.lineCount()) {
-        try self.deleteRange(self.row, self.rope.lineStart(self.row), self.rope.lineStart(self.row + 1));
-        self.col = 0;
-    } else if (self.row > 0) {
-        try self.deleteRange(self.row - 1, self.contentEnd(self.row - 1), self.rope.len());
-        self.row -= 1;
-        self.col = self.contentLength(self.row);
-    } else {
-        if (self.rope.len() == 0) return;
-        try self.deleteRange(0, 0, self.rope.len());
-        self.col = 0;
-    }
-    self.markModified();
-}
-
-/// Ctrl+Shift+D: a copy of the line below it; the cursor moves to the copy
-/// at the same column.
-fn duplicateLine(self: *Editor) !void {
-    const content = try self.dupeLine(self.row);
-    defer self.allocator.free(content);
-    const text = try std.mem.concat(self.allocator, u8, &.{ self.line_ending.bytes(), content });
-    defer self.allocator.free(text);
-    try self.insertAt(self.row, self.contentEnd(self.row), text);
-    self.row += 1;
-    self.markModified();
-}
-
 const Direction = enum { up, down };
 
-/// Ctrl+Alt+Up/Down: a copy of the line above or below it; the cursor ends
-/// at the end of the copy.
-fn copyLine(self: *Editor, direction: Direction) !void {
-    const content = try self.dupeLine(self.row);
-    defer self.allocator.free(content);
+/// Ctrl+Alt+Up/Down: copies the selected lines (or the cursor line) above or
+/// below them and selects the copy.
+fn copyLines(self: *Editor, direction: Direction) !void {
+    const rows = self.selectedRows();
+    const block_start = self.rope.lineStart(rows.first);
+    const block_end = self.contentEnd(rows.last);
+    var block: std.ArrayList(u8) = .empty;
+    defer block.deinit(self.allocator);
+    try self.rope.appendRange(self.allocator, block_start, block_end, &block);
     const eol = self.line_ending.bytes();
-    switch (direction) {
-        .up => {
-            const text = try std.mem.concat(self.allocator, u8, &.{ content, eol });
-            defer self.allocator.free(text);
-            try self.insertAt(self.row, self.rope.lineStart(self.row), text);
-        },
-        .down => {
-            const text = try std.mem.concat(self.allocator, u8, &.{ eol, content });
-            defer self.allocator.free(text);
-            try self.insertAt(self.row, self.contentEnd(self.row), text);
-            self.row += 1;
-        },
-    }
-    self.col = content.len;
+
+    const copy_start = switch (direction) {
+        .up => block_start,
+        .down => block_end + eol.len,
+    };
+    const text = switch (direction) {
+        .up => try std.mem.concat(self.allocator, u8, &.{ block.items, eol }),
+        .down => try std.mem.concat(self.allocator, u8, &.{ eol, block.items }),
+    };
+    defer self.allocator.free(text);
+    try self.insertAt(if (direction == .up) block_start else block_end, text);
+    self.select(copy_start, copy_start + block.items.len);
     self.markModified();
 }
 
-/// Ctrl+Shift+Up/Down: swaps the line with its neighbor; the cursor goes to
-/// the start of the moved line.
-fn moveLine(self: *Editor, direction: Direction) !void {
-    const first = switch (direction) {
-        .up => if (self.row == 0) return else self.row - 1,
-        .down => if (self.row + 1 >= self.rope.lineCount()) return else self.row,
+/// Ctrl+Shift+Up/Down: moves the selected lines (or the cursor line) past
+/// the neighboring line. The cursor goes to the start of the moved lines;
+/// a selection is kept over them.
+fn moveLines(self: *Editor, direction: Direction) !void {
+    const had_selection = self.selection() != null;
+    const rows = self.selectedRows();
+    const upper_row, const lower_first, const lower_last = switch (direction) {
+        .up => if (rows.first == 0) return else .{ rows.first - 1, rows.first, rows.last },
+        .down => if (rows.last + 1 >= self.rope.lineCount()) return else .{ rows.first, rows.last + 1, rows.last + 1 },
     };
-    const upper = try self.dupeLine(first);
-    defer self.allocator.free(upper);
-    const lower = try self.dupeLine(first + 1);
-    defer self.allocator.free(lower);
+    // The text is upper block + separator + lower block; the two swap.
+    const upper_last = lower_first - 1;
+    const start = self.rope.lineStart(upper_row);
+    const end = self.contentEnd(lower_last);
 
+    var upper: std.ArrayList(u8) = .empty;
+    defer upper.deinit(self.allocator);
+    try self.rope.appendRange(self.allocator, start, self.contentEnd(upper_last), &upper);
     var separator: std.ArrayList(u8) = .empty;
     defer separator.deinit(self.allocator);
-    try self.rope.appendRange(self.allocator, self.contentEnd(first), self.rope.lineStart(first + 1), &separator);
+    try self.rope.appendRange(self.allocator, self.contentEnd(upper_last), self.rope.lineStart(lower_first), &separator);
+    var lower: std.ArrayList(u8) = .empty;
+    defer lower.deinit(self.allocator);
+    try self.rope.appendRange(self.allocator, self.rope.lineStart(lower_first), end, &lower);
 
-    const text = try std.mem.concat(self.allocator, u8, &.{ lower, separator.items, upper });
+    const text = try std.mem.concat(self.allocator, u8, &.{ lower.items, separator.items, upper.items });
     defer self.allocator.free(text);
-    const start = self.rope.lineStart(first);
-    try self.deleteRange(first, start, self.contentEnd(first + 1));
-    try self.insertAt(first, start, text);
-    self.row = if (direction == .up) first else first + 1;
-    self.col = 0;
-    self.markModified();
-}
+    try self.deleteRange(start, end);
+    try self.insertAt(start, text);
 
-/// Ctrl+J: appends the next line, its indentation replaced by one space.
-fn joinLines(self: *Editor) !void {
-    if (self.row + 1 >= self.rope.lineCount()) return;
-    const next = try self.dupeLine(self.row + 1);
-    defer self.allocator.free(next);
-    const rest = std.mem.trimStart(u8, next, &std.ascii.whitespace);
-    const text = try std.mem.concat(self.allocator, u8, &.{ " ", rest });
-    defer self.allocator.free(text);
-
-    const end = self.contentEnd(self.row);
-    try self.deleteRange(self.row, end, self.contentEnd(self.row + 1));
-    try self.insertAt(self.row, end, text);
-    self.col = self.contentLength(self.row);
-    self.markModified();
-}
-
-/// Ctrl+/: LiteIDE's unCommentSelection for the cursor line. Zig comments
-/// go after the indentation with a space, as LiteIDE does for Go; C and C++
-/// comments go at the start of the line, as in its Kate definitions.
-fn toggleComment(self: *Editor) !void {
-    const after_indent, const add_space = switch (self.language) {
-        .plain => return,
-        .zig => .{ true, true },
-        .c, .cpp => .{ false, false },
+    const moved_start, const moved_len = switch (direction) {
+        .up => .{ start, lower.items.len },
+        .down => .{ start + lower.items.len + separator.items.len, upper.items.len },
     };
-    const marker = "//";
-    const line = try self.dupeLine(self.row);
-    defer self.allocator.free(line);
-    if (line.len == 0) return;
-    const line_start = self.rope.lineStart(self.row);
-
-    var first: usize = 0;
-    while (first < line.len and std.ascii.isWhitespace(line[first])) first += 1;
-    if (first == line.len) return;
-
-    if (std.mem.startsWith(u8, line[first..], marker)) {
-        var count = marker.len;
-        if (add_space and first + count < line.len and line[first + count] == ' ') count += 1;
-        try self.deleteRange(self.row, line_start + first, line_start + first + count);
-        if (self.col >= first + count) {
-            self.col -= count;
-        } else if (self.col > first) {
-            self.col = first;
-        }
+    if (had_selection) {
+        self.select(moved_start + moved_len, moved_start);
     } else {
-        const at = if (after_indent) first else 0;
-        const text = if (add_space) marker ++ " " else marker;
-        try self.insertAt(self.row, line_start + at, text);
-        if (self.col >= at) self.col += text.len;
+        self.anchor = null;
+        self.setCursor(moved_start);
     }
+    self.markModified();
+}
+
+/// Ctrl+J: LiteIDE's joinLines. Appends the next line with its indentation
+/// replaced by one space, once per selected line break (at least once). The
+/// cursor ends after the last joined text.
+fn joinLines(self: *Editor) !void {
+    const cursor = self.cursorOffset();
+    const range = self.selection() orelse Range{ .start = cursor, .end = cursor };
+    const first = self.rope.lineOf(range.start);
+    const last = self.rope.lineOf(range.end -| 1);
+    var count = @max(1, last -| first);
+    self.anchor = null;
+    self.row = first;
+    var changed = false;
+    while (count > 0 and self.row + 1 < self.rope.lineCount()) : (count -= 1) {
+        const next = try self.dupeLine(self.row + 1);
+        defer self.allocator.free(next);
+        const rest = std.mem.trimStart(u8, next, &std.ascii.whitespace);
+        const text = try std.mem.concat(self.allocator, u8, &.{ " ", rest });
+        defer self.allocator.free(text);
+
+        const end = self.contentEnd(self.row);
+        try self.deleteRange(end, self.contentEnd(self.row + 1));
+        try self.insertAt(end, text);
+        self.col = self.contentLength(self.row);
+        changed = true;
+    }
+    if (changed) {
+        self.markModified();
+    } else {
+        self.col = @min(self.col, self.contentLength(self.row));
+    }
+}
+
+const CommentStyle = struct {
+    single: []const u8,
+    multi: ?struct { start: []const u8, end: []const u8 },
+    after_indent: bool,
+    add_space: bool,
+};
+
+/// Zig comments go after the indentation with a space, as LiteIDE does for
+/// Go; C and C++ comments go at the start of the line, as in its Kate
+/// definitions, which also define /* */.
+fn commentStyle(language: syntax.Language) ?CommentStyle {
+    return switch (language) {
+        .plain => null,
+        .zig => .{ .single = "//", .multi = null, .after_indent = true, .add_space = true },
+        .c, .cpp => .{ .single = "//", .multi = .{ .start = "/*", .end = "*/" }, .after_indent = false, .add_space = false },
+    };
+}
+
+/// Ctrl+/: Qt Creator's unCommentSelection (AutoComment), as used by LiteIDE.
+fn toggleComment(self: *Editor) !void {
+    const style = commentStyle(self.language) orelse return;
+    const cursor = self.cursorOffset();
+    const anchor = if (self.anchor) |a| self.offsetOf(a) else cursor;
+    const has_selection = anchor != cursor;
+    const anchor_is_start = anchor <= cursor;
+    var start = @min(anchor, cursor);
+    var end = @max(anchor, cursor);
+    const start_row = self.rope.lineOf(start);
+    var end_row = self.rope.lineOf(end);
+    if (end > start and self.rope.lineStart(end_row) == end) {
+        end_row -= 1;
+        end = self.contentEnd(end_row);
+    }
+
+    var multi_uncomment = false;
+    var multi_comment = false;
+    if (has_selection) if (style.multi) |multi| {
+        const start_text = try self.dupeLine(start_row);
+        defer self.allocator.free(start_text);
+        var start_pos = start - self.rope.lineStart(start_row);
+        const has_leading = std.mem.trim(u8, start_text[0..start_pos], &std.ascii.whitespace).len > 0;
+        if (start_pos >= multi.start.len and std.mem.eql(u8, start_text[start_pos - multi.start.len .. start_pos], multi.start)) {
+            start_pos -= multi.start.len;
+            start -= multi.start.len;
+        }
+        const has_sel_start = std.mem.startsWith(u8, start_text[start_pos..], multi.start);
+
+        const end_text = try self.dupeLine(end_row);
+        defer self.allocator.free(end_text);
+        var end_pos = end - self.rope.lineStart(end_row);
+        const before_end = try std.mem.replaceOwned(u8, self.allocator, end_text[0..end_pos], style.single, "");
+        defer self.allocator.free(before_end);
+        const has_trailing = std.mem.trim(u8, before_end, &std.ascii.whitespace).len > 0 and
+            std.mem.trim(u8, end_text[end_pos..], &std.ascii.whitespace).len > 0;
+        if (std.mem.startsWith(u8, end_text[end_pos..], multi.end)) {
+            end_pos += multi.end.len;
+            end += multi.end.len;
+        }
+        const has_sel_end = end_pos >= multi.end.len and std.mem.eql(u8, end_text[end_pos - multi.end.len .. end_pos], multi.end);
+
+        multi_uncomment = has_sel_start and has_sel_end;
+        multi_comment = !multi_uncomment and (has_leading or has_trailing);
+    };
+
+    var t = self.track();
+    var single_uncomment = false;
+    if (multi_uncomment) {
+        const multi = style.multi.?;
+        try self.trackedDelete(&t, end - multi.end.len, end);
+        try self.trackedDelete(&t, start, start + multi.start.len);
+    } else if (multi_comment) {
+        const multi = style.multi.?;
+        try self.trackedInsert(&t, end, multi.end);
+        try self.trackedInsert(&t, start, multi.start);
+    } else {
+        single_uncomment = true;
+        for (start_row..end_row + 1) |row| {
+            const text = std.mem.trim(u8, try self.loadLine(row), &std.ascii.whitespace);
+            if (text.len > 0 and !std.mem.startsWith(u8, text, style.single)) {
+                single_uncomment = false;
+                break;
+            }
+        }
+        if (!has_selection and self.contentLength(self.row) == 0) single_uncomment = false;
+
+        var first_offset: ?usize = null;
+        for (start_row..end_row + 1) |row| {
+            const line = try self.dupeLine(row);
+            defer self.allocator.free(line);
+            const line_start = self.rope.lineStart(row);
+            if (single_uncomment) {
+                var i: usize = 0;
+                while (i + style.single.len <= line.len) : (i += 1) {
+                    if (std.mem.startsWith(u8, line[i..], style.single)) {
+                        var count = style.single.len;
+                        if (style.add_space and i + count < line.len and line[i + count] == ' ') count += 1;
+                        try self.trackedDelete(&t, line_start + i, line_start + i + count);
+                        break;
+                    }
+                    if (!std.ascii.isWhitespace(line[i])) break;
+                }
+            } else {
+                const first = std.mem.indexOfNone(u8, line, &std.ascii.whitespace) orelse continue;
+                var at: usize = 0;
+                if (style.after_indent) {
+                    at = first;
+                    if (first_offset) |limit| at = @min(at, limit);
+                }
+                if (first_offset == null) first_offset = at;
+                const text = if (style.after_indent and style.add_space) "// " else style.single;
+                try self.trackedInsert(&t, line_start + at, text);
+            }
+        }
+    }
+
+    if (has_selection and !multi_uncomment and !single_uncomment) {
+        // Move the comment markers into the selection.
+        const new_start = if (multi_comment) start else self.rope.lineStart(start_row);
+        if (anchor_is_start) t.anchor = new_start else t.cursor = new_start;
+    }
+    self.finishTracked(t, has_selection);
     self.markModified();
 }
 
@@ -700,6 +1255,7 @@ fn gotoMatchBrace(self: *Editor) !void {
 }
 
 fn jumpTo(self: *Editor, row: usize, col: usize) void {
+    self.anchor = null;
     self.row = row;
     self.col = col;
     self.goal_column = null;
@@ -714,42 +1270,6 @@ fn lexBrackets(self: *Editor, row: usize, state: syntax.State, out: *std.ArrayLi
     try self.rope.appendRange(self.allocator, self.rope.lineStart(row), self.contentEnd(row), &self.highlight_buffer);
     self.spans.clearRetainingCapacity();
     return syntax.lexLine(self.allocator, self.language, self.highlight_buffer.items, state, &self.spans, out);
-}
-
-fn deleteBackward(self: *Editor) !void {
-    const line_start = self.rope.lineStart(self.row);
-    if (self.col > 0) {
-        const line = try self.loadLine(self.row);
-        const unit_start = text_layout.prevBoundary(line, self.col);
-        try self.deleteRange(self.row, line_start + unit_start, line_start + self.col);
-        self.col = unit_start;
-    } else if (self.row > 0) {
-        // Join with the previous line by deleting its line ending.
-        const previous_length = self.contentLength(self.row - 1);
-        try self.deleteRange(self.row - 1, self.contentEnd(self.row - 1), line_start);
-        self.row -= 1;
-        self.col = previous_length;
-    } else {
-        return;
-    }
-    self.modified = true;
-    self.goal_column = null;
-}
-
-fn deleteForward(self: *Editor) !void {
-    const offset = self.cursorOffset();
-    if (self.col < self.contentLength(self.row)) {
-        const line = try self.loadLine(self.row);
-        const unit_end = text_layout.nextBoundary(line, self.col);
-        try self.deleteRange(self.row, offset, offset + (unit_end - self.col));
-    } else if (self.row + 1 < self.rope.lineCount()) {
-        // Join with the next line by deleting this line's ending.
-        try self.deleteRange(self.row, offset, self.rope.lineStart(self.row + 1));
-    } else {
-        return;
-    }
-    self.modified = true;
-    self.goal_column = null;
 }
 
 fn cursorOffset(self: Editor) usize {
@@ -796,6 +1316,7 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
     const cursor_width = text_layout.widthAt(cursor_line, self.col, self.width_method);
     if (self.follow_cursor) self.scrollToShowCursor(cursor_column, cursor_width, win.height, text_width);
 
+    const selected = self.selection();
     var state = try self.lineStartState(self.scroll_row);
     var screen_row: u16 = 0;
     while (screen_row < win.height) : (screen_row += 1) {
@@ -817,7 +1338,18 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
             try self.line_states.append(self.allocator, state);
         }
         const text_win = win.child(.{ .x_off = gutter_width, .y_off = screen_row, .height = 1 });
-        drawLine(text_win, line.items, self.spans.items, self.scroll_column, self.width_method, theme);
+        const line_selection: ?LineSelection = if (selected) |range| blk: {
+            const line_start = self.rope.lineStart(row);
+            const content_end = line_start + line.items.len;
+            const line_end = if (row + 1 < line_count) self.rope.lineStart(row + 1) else content_end;
+            if (range.end <= line_start or range.start >= line_end) break :blk null;
+            break :blk .{
+                .start = @max(range.start, line_start) - line_start,
+                .end = @min(range.end, content_end) - line_start,
+                .line_ending = range.end > content_end and row + 1 < line_count,
+            };
+        } else null;
+        drawLine(text_win, line.items, self.spans.items, line_selection, self.scroll_column, self.width_method, theme);
     }
 
     const cursor_visible = self.row >= self.scroll_row and self.row < self.scroll_row + win.height and
@@ -855,10 +1387,29 @@ fn scrollToShowCursor(self: *Editor, cursor_column: usize, cursor_width: usize, 
     }
 }
 
+/// The selected part of one line, in bytes of its content; `line_ending`
+/// when the selection continues past the end of the line.
+const LineSelection = struct { start: usize, end: usize, line_ending: bool };
+
+fn selectedStyle(style: vaxis.Style, theme: Theme) vaxis.Style {
+    var result = style;
+    if (theme.selection.bg != .default) result.bg = theme.selection.bg;
+    if (theme.selection.reverse) result.reverse = true;
+    return result;
+}
+
 /// Draws one line into a one-row window, skipping the first `scroll_column`
 /// columns. Units cut by the left or right edge are drawn as spaces.
 /// `spans` must be sorted and non-overlapping.
-fn drawLine(win: vaxis.Window, line: []const u8, spans: []const syntax.Span, scroll_column: usize, method: text_layout.WidthMethod, theme: Theme) void {
+fn drawLine(
+    win: vaxis.Window,
+    line: []const u8,
+    spans: []const syntax.Span,
+    line_selection: ?LineSelection,
+    scroll_column: usize,
+    method: text_layout.WidthMethod,
+    theme: Theme,
+) void {
     var column: usize = 0;
     var span_index: usize = 0;
     var units = text_layout.UnitIterator.init(line);
@@ -867,10 +1418,17 @@ fn drawLine(win: vaxis.Window, line: []const u8, spans: []const syntax.Span, scr
         defer column += width;
 
         while (span_index < spans.len and spans[span_index].end <= unit.start) span_index += 1;
-        const style: vaxis.Style = if (span_index < spans.len and spans[span_index].start <= unit.start)
+        var style: vaxis.Style = if (span_index < spans.len and spans[span_index].start <= unit.start)
             theme.syntax.get(spans[span_index].category)
         else
             .{};
+        var special = theme.special_char;
+        if (line_selection) |sel| {
+            if (unit.start >= sel.start and unit.start < sel.end) {
+                style = selectedStyle(style, theme);
+                special = selectedStyle(special, theme);
+            }
+        }
 
         if (column + width <= scroll_column) continue;
         if (column >= scroll_column + win.width) return;
@@ -887,9 +1445,13 @@ fn drawLine(win: vaxis.Window, line: []const u8, spans: []const syntax.Span, scr
                 }
             },
             .tab => fillSpaces(win, column, width, scroll_column, style),
-            .control => drawAscii(win, text_layout.controlText(line[unit.start]), column, scroll_column, theme.special_char),
-            .invalid => drawAscii(win, text_layout.invalidText(line[unit.start]), column, scroll_column, theme.special_char),
+            .control => drawAscii(win, text_layout.controlText(line[unit.start]), column, scroll_column, special),
+            .invalid => drawAscii(win, text_layout.invalidText(line[unit.start]), column, scroll_column, special),
         }
+    }
+    // A selected line ending shows as one selected cell after the text.
+    if (line_selection) |sel| {
+        if (sel.line_ending) fillSpaces(win, column, 1, scroll_column, selectedStyle(.{}, theme));
     }
 }
 
@@ -1052,8 +1614,11 @@ test "line commands" {
     try press(&editor, Key.down, .{ .ctrl = true, .alt = true });
     try expectText(&editor, "one\ntwo\nthree\nthree\nthree");
     try expectCursor(&editor, 3, 5);
+    // LiteIDE leaves the copy selected.
+    try testing.expectEqual(Range{ .start = 14, .end = 19 }, editor.selection().?);
 
     // Deleting the last line removes the preceding line ending.
+    editor.anchor = null;
     editor.row = 4;
     try press(&editor, 'k', .{ .ctrl = true, .shift = true });
     try expectText(&editor, "one\ntwo\nthree\nthree");
@@ -1202,4 +1767,194 @@ test "tab inserts one indentation unit, as in LiteIDE" {
     editor.indent = .tabs;
     try editor.insertIndent();
     try expectText(&editor, "ab    \t");
+}
+
+fn expectSelection(editor: *Editor, start: usize, end: usize) !void {
+    const range = editor.selection() orelse return error.TestExpectedSelection;
+    try testing.expectEqual(start, range.start);
+    try testing.expectEqual(end, range.end);
+}
+
+test "shift+movement selects; typing replaces; left/right collapse" {
+    var editor = try editorWithText("hello world\nsecond");
+    defer editor.deinit();
+    for (0..5) |_| try press(&editor, Key.right, .{ .shift = true });
+    try expectSelection(&editor, 0, 5);
+    try press(&editor, Key.left, .{});
+    try expectCursor(&editor, 0, 0);
+    try testing.expect(editor.selection() == null);
+
+    try press(&editor, Key.end, .{ .shift = true });
+    try expectSelection(&editor, 0, 11);
+    try press(&editor, Key.right, .{});
+    try expectCursor(&editor, 0, 11);
+
+    try press(&editor, Key.down, .{ .shift = true });
+    try expectSelection(&editor, 11, 18);
+    try editor.handleKey(.{ .codepoint = 'X', .text = "X" });
+    try expectText(&editor, "hello worldX");
+
+    try press(&editor, Key.home, .{ .ctrl = true, .shift = true });
+    try press(&editor, Key.backspace, .{});
+    try expectText(&editor, "");
+}
+
+test "ctrl+a, copy, cut and paste" {
+    var clipboard: Clipboard = .init(testing.allocator);
+    defer clipboard.deinit();
+    var editor = try editorWithText("one\r\ntwo");
+    defer editor.deinit();
+    editor.clipboard = &clipboard;
+
+    try press(&editor, 'a', .{ .ctrl = true });
+    try press(&editor, 'c', .{ .ctrl = true });
+    try testing.expectEqualStrings("one\r\ntwo", clipboard.text.items);
+    try testing.expect(clipboard.system_pending);
+
+    try press(&editor, Key.end, .{});
+    try press(&editor, 'v', .{ .ctrl = true });
+    try expectText(&editor, "one\r\ntwoone\r\ntwo");
+    try expectCursor(&editor, 2, 3);
+
+    try press(&editor, Key.home, .{ .shift = true });
+    try press(&editor, 'x', .{ .ctrl = true });
+    try testing.expectEqualStrings("two", clipboard.text.items);
+    try expectText(&editor, "one\r\ntwoone\r\n");
+
+    // Pasting over a selection replaces it.
+    try press(&editor, Key.up, .{ .shift = true });
+    try press(&editor, Key.insert, .{ .shift = true });
+    try expectText(&editor, "one\r\ntwo");
+}
+
+test "ctrl+ins copies the line, shift+del cuts it" {
+    var clipboard: Clipboard = .init(testing.allocator);
+    defer clipboard.deinit();
+    var editor = try editorWithText("a\nbb\nccc");
+    defer editor.deinit();
+    editor.clipboard = &clipboard;
+    editor.row = 1;
+    editor.col = 1;
+
+    try press(&editor, Key.insert, .{ .ctrl = true });
+    try testing.expectEqualStrings("bb\n", clipboard.text.items);
+    try expectCursor(&editor, 1, 1);
+
+    try press(&editor, Key.delete, .{ .shift = true });
+    try expectText(&editor, "a\nccc");
+    try expectCursor(&editor, 1, 0);
+
+    // On the last line the preceding line ending goes with it.
+    try press(&editor, Key.delete, .{ .shift = true });
+    try testing.expectEqualStrings("\nccc", clipboard.text.items);
+    try expectText(&editor, "a");
+}
+
+test "word movement and deletion follow Qt's word boundaries" {
+    var editor = try editorWithText("foo.bar(baz)  qux\nnext");
+    defer editor.deinit();
+    const stops = [_]usize{ 3, 4, 7, 8, 11, 14, 17 };
+    for (stops) |stop| {
+        try press(&editor, Key.right, .{ .ctrl = true });
+        try testing.expectEqual(stop, editor.col);
+    }
+    try press(&editor, Key.right, .{ .ctrl = true });
+    try expectCursor(&editor, 1, 0);
+    try press(&editor, Key.left, .{ .ctrl = true });
+    try expectCursor(&editor, 0, 17);
+    const back = [_]usize{ 14, 11, 8, 7, 4, 3, 0 };
+    for (back) |stop| {
+        try press(&editor, Key.left, .{ .ctrl = true });
+        try testing.expectEqual(stop, editor.col);
+    }
+
+    var words = try editorWithText("foo  bar");
+    defer words.deinit();
+    words.moveToLineEnd();
+    try press(&words, Key.backspace, .{ .ctrl = true });
+    try expectText(&words, "foo  ");
+    // Whitespace before the cursor goes on its own.
+    try press(&words, Key.backspace, .{ .ctrl = true });
+    try expectText(&words, "foo");
+    words.col = 0;
+    try press(&words, Key.delete, .{ .ctrl = true });
+    try expectText(&words, "");
+}
+
+test "tab and shift+tab on a multi-line selection" {
+    var editor = try editorWithText("a\n  b\nc");
+    defer editor.deinit();
+    try press(&editor, Key.down, .{ .shift = true });
+    try press(&editor, Key.down, .{ .shift = true });
+    try press(&editor, Key.tab, .{});
+    // The last line is not touched: the selection ends at its start.
+    try expectText(&editor, "    a\n      b\nc");
+    try expectSelection(&editor, 0, 14);
+
+    try press(&editor, Key.tab, .{ .shift = true });
+    try expectText(&editor, "a\n  b\nc");
+    try press(&editor, Key.tab, .{ .shift = true });
+    try expectText(&editor, "a\n b\nc");
+
+    // Inside one line, Tab replaces the selection.
+    var single = try editorWithText("abc");
+    defer single.deinit();
+    single.col = 1;
+    try press(&single, Key.right, .{ .shift = true });
+    try press(&single, Key.tab, .{});
+    try expectText(&single, "a    c");
+}
+
+test "ctrl+/ on a selection" {
+    var editor = try editorWithText("    a\n      b\n\n  c");
+    defer editor.deinit();
+    editor.language = .zig;
+    try press(&editor, 'a', .{ .ctrl = true });
+    try press(&editor, '/', .{ .ctrl = true });
+    // Lines indented deeper than the first get the marker at its column.
+    try expectText(&editor, "    // a\n    //   b\n\n  // c");
+    try expectSelection(&editor, 0, editor.rope.len());
+    try press(&editor, '/', .{ .ctrl = true });
+    try expectText(&editor, "    a\n      b\n\n  c");
+
+    // C: a selection inside a line becomes a block comment.
+    var c_editor = try editorWithText("int x = 1;");
+    defer c_editor.deinit();
+    c_editor.language = .c;
+    c_editor.col = 4;
+    try press(&c_editor, Key.right, .{ .shift = true });
+    try press(&c_editor, '/', .{ .ctrl = true });
+    try expectText(&c_editor, "int /*x*/ = 1;");
+    // As in Qt, the cursor at the insertion point of "*/" stays before it.
+    try expectSelection(&c_editor, 4, 7);
+    try press(&c_editor, '/', .{ .ctrl = true });
+    try expectText(&c_editor, "int x = 1;");
+}
+
+test "moving and joining selected lines" {
+    var editor = try editorWithText("1\n2\n3\n4");
+    defer editor.deinit();
+    editor.row = 1;
+    try press(&editor, Key.down, .{ .shift = true });
+    try press(&editor, Key.right, .{ .shift = true });
+    try press(&editor, Key.up, .{ .ctrl = true, .shift = true });
+    try expectText(&editor, "2\n3\n1\n4");
+    try expectSelection(&editor, 0, 3);
+    try press(&editor, Key.down, .{ .ctrl = true, .shift = true });
+    try press(&editor, Key.down, .{ .ctrl = true, .shift = true });
+    try expectText(&editor, "1\n4\n2\n3");
+
+    try press(&editor, 'j', .{ .ctrl = true });
+    try expectText(&editor, "1\n4\n2 3");
+    try testing.expect(editor.selection() == null);
+}
+
+test "duplicate keeps the original selection" {
+    var editor = try editorWithText("abc");
+    defer editor.deinit();
+    try press(&editor, Key.right, .{ .shift = true });
+    try press(&editor, Key.right, .{ .shift = true });
+    try press(&editor, 'd', .{ .ctrl = true, .shift = true });
+    try expectText(&editor, "ababc");
+    try expectSelection(&editor, 0, 2);
 }

@@ -54,6 +54,7 @@ pub fn main(init: std.process.Init) !void {
     try loop.start();
     defer loop.stop();
     app.runner.waker = .{ .context = &loop, .wake = wakeLoop };
+    app.editor.clipboard = &app.clipboard;
     defer app.shutdown();
 
     try vx.enterAltScreen(tty.writer());
@@ -81,6 +82,11 @@ pub fn main(init: std.process.Init) !void {
             .build_update => {},
         }
         app.pollBuild();
+        if (app.clipboard.system_pending) {
+            app.clipboard.system_pending = false;
+            // OSC 52; terminals that do not support it ignore it.
+            try vx.copyToSystemClipboard(tty.writer(), app.clipboard.text.items, gpa);
+        }
 
         _ = frame_arena.reset(.retain_capacity);
         const win = vx.window();
@@ -97,4 +103,5 @@ test {
     _ = @import("file_save.zig");
     _ = @import("diagnostics.zig");
     _ = @import("syntax.zig");
+    _ = @import("Clipboard.zig");
 }

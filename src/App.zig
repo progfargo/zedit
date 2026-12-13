@@ -17,6 +17,7 @@ const Editor = @import("Editor.zig");
 const FileTree = @import("FileTree.zig");
 const OutputPanel = @import("OutputPanel.zig");
 const BuildRunner = @import("BuildRunner.zig");
+const Clipboard = @import("Clipboard.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -32,6 +33,7 @@ tree: FileTree,
 editor: Editor,
 output: OutputPanel,
 runner: BuildRunner,
+clipboard: Clipboard,
 
 /// Replaced by main.zig once the terminal's capabilities are known.
 theme: Theme = theme_module.basic16,
@@ -76,6 +78,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .editor = editor,
         .output = OutputPanel.init(allocator),
         .runner = BuildRunner.init(allocator, io),
+        .clipboard = Clipboard.init(allocator),
     };
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
     return app;
@@ -86,6 +89,7 @@ pub fn deinit(self: *App) void {
     self.tree.deinit();
     self.editor.deinit();
     self.output.deinit();
+    self.clipboard.deinit();
     self.build_output.deinit(self.allocator);
     self.* = undefined;
 }

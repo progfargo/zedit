@@ -100,6 +100,29 @@ pub fn lineEnd(self: Rope, row: usize) usize {
     return self.len();
 }
 
+/// The line containing byte `offset` (the number of newlines before it).
+/// `offset` may equal `len()`.
+pub fn lineOf(self: Rope, offset: usize) usize {
+    assert(offset <= self.len());
+    var node = self.root;
+    var i = offset;
+    var row: usize = 0;
+    while (true) {
+        switch (node.kind) {
+            .leaf => return row + std.mem.countScalar(u8, node.text()[0..i], '\n'),
+            .branch => |branch| {
+                if (i < branch.left.len) {
+                    node = branch.left;
+                } else {
+                    i -= branch.left.len;
+                    row += branch.left.newlines;
+                    node = branch.right;
+                }
+            },
+        }
+    }
+}
+
 pub fn byteAt(self: Rope, offset: usize) u8 {
     assert(offset < self.len());
     var node = self.root;
@@ -559,5 +582,7 @@ test "random edits match a plain array" {
         }
         try expectText(rope, model.items);
         try testing.expectEqual(std.mem.countScalar(u8, model.items, '\n') + 1, rope.lineCount());
+        const probe = random.uintAtMost(usize, model.items.len);
+        try testing.expectEqual(std.mem.countScalar(u8, model.items[0..probe], '\n'), rope.lineOf(probe));
     }
 }

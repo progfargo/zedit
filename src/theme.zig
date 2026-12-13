@@ -23,6 +23,9 @@ pub const Theme = struct {
     message_error: Style,
     /// Commands zedit runs ("$ zig build") and the input prompt.
     message_command: Style,
+    /// Applied over the syntax style of selected text: its background, or
+    /// reverse video.
+    selection: Style,
     /// One style per LiteIDE color-scheme entry.
     syntax: SyntaxStyles,
 
@@ -55,6 +58,7 @@ pub const truecolor: Theme = .{
     .message_warning = .{ .fg = rgb(0xc89a2c) },
     .message_error = .{ .fg = rgb(0xd9534f), .bold = true },
     .message_command = .{ .fg = rgb(0x4fa3e0), .bold = true },
+    .selection = .{ .bg = rgb(0x264f78) },
     // LiteIDE's default scheme assigns the categories below; its colors are
     // for a white background, so these are mid-tones in the same hues.
     // Function, FuncDecl and Symbol are plain text there.
@@ -101,6 +105,7 @@ pub const basic16: Theme = .{
     .message_warning = .{ .fg = .{ .index = yellow } },
     .message_error = .{ .fg = .{ .index = red }, .bold = true },
     .message_command = .{ .fg = .{ .index = cyan }, .bold = true },
+    .selection = .{ .reverse = true },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .fg = .{ .index = blue }, .bold = true },
@@ -135,6 +140,7 @@ pub const monochrome: Theme = .{
     .message_warning = .{ .bold = true },
     .message_error = .{ .bold = true },
     .message_command = .{ .bold = true },
+    .selection = .{ .reverse = true },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .bold = true },

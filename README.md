@@ -33,19 +33,26 @@ downloaded by `zig build`.
 | ↑ ↓ PgUp PgDn Home End | file tree | move the selection |
 | Enter | file tree | open a file, or expand/collapse a folder |
 | → ← | file tree | expand / collapse; ← on a file selects its folder |
-| arrows, End, PgUp, PgDn | editor | move the cursor |
-| Home | editor | first non-blank character, then column 0 |
+| arrows, End, PgUp, PgDn | editor | move the cursor; with Shift, select |
+| Home | editor | first non-blank character, then column 0; with Shift, select |
+| Ctrl+← / Ctrl+→ | editor | previous / next word; with Shift, select |
+| Ctrl+Home / Ctrl+End | editor | start / end of the file; with Shift, select |
+| Ctrl+A | editor | select all |
+| Ctrl+C / Ctrl+X | editor | copy / cut the selection |
+| Ctrl+V, Shift+Ins | editor | paste |
+| Ctrl+Ins / Shift+Del | editor | copy / cut the selection, or the whole line |
+| Ctrl+Backspace / Ctrl+Delete | editor | delete to the previous / next word |
 | Ctrl+↑ / Ctrl+↓, Ctrl+PgUp / Ctrl+PgDn | editor | scroll without moving the cursor |
 | Enter, Shift+Enter | editor | new line with indentation (see Behavior) |
 | Ctrl+Enter / Ctrl+Shift+Enter | editor | insert a line after / before the current one |
-| Tab / Shift+Tab | editor | indent / unindent at the cursor |
+| Tab / Shift+Tab | editor | indent / unindent at the cursor, or the selected lines |
 | Backspace | editor | after a space: unindent; otherwise delete one character |
-| Ctrl+Shift+K | editor | delete line |
-| Ctrl+Shift+D | editor | duplicate line |
-| Ctrl+Shift+↑ / ↓ | editor | move line up / down |
-| Ctrl+Alt+↑ / ↓ | editor | copy line up / down |
-| Ctrl+J | editor | join with the next line |
-| Ctrl+/ | editor | toggle a `//` comment |
+| Ctrl+Shift+K | editor | delete the selection, or the line |
+| Ctrl+Shift+D | editor | duplicate the selection, or the line |
+| Ctrl+Shift+↑ / ↓ | editor | move the selected lines up / down |
+| Ctrl+Alt+↑ / ↓ | editor | copy the selected lines up / down |
+| Ctrl+J | editor | join lines |
+| Ctrl+/ | editor | toggle comments on the selected lines |
 | Ctrl+E | editor | go to the matching bracket |
 | ↑ ↓ PgUp PgDn Home End | output | select a line |
 | Enter | output | open the selected error location, or send the input line |
@@ -65,6 +72,12 @@ downloaded by `zig build`.
   is; Enter keeps the indentation before the cursor rounded down to whole
   units, adds one after a line ending in `{` or `(`, and Enter between `{}`
   or `()` puts the closing bracket on its own line.
+- **Selection and clipboard:** as in LiteIDE (Qt): typing, Enter, paste,
+  Backspace and Delete replace the selection; Left/Right on a selection go to
+  its start/end; words are delimited like in Qt. Copies are kept in zedit
+  and also sent to the terminal's clipboard with OSC 52, so they can be
+  pasted in other programs where the terminal allows it. Text copied
+  elsewhere is pasted with the terminal's own paste key (bracketed paste).
 - **Line commands and brackets:** follow LiteIDE's editor actions. Ctrl+E
   ignores brackets in strings and comments. Ctrl+/ puts Zig comments after
   the indentation with a space (as LiteIDE does for Go) and C/C++ comments at
@@ -103,7 +116,7 @@ downloaded by `zig build`.
 - [ ] Choosing other build steps (`zig build -l`) and build options
 - [ ] Multiple open files (tabs)
 - [ ] Undo / redo
-- [ ] Selection, copy, cut
+- [x] Selection, copy, cut, paste
 - [x] Syntax highlighting (Zig, C, C++)
 - [ ] Search in file and in project
 - [ ] ZLS: diagnostics, completion, go to definition, outline
