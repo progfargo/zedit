@@ -43,6 +43,8 @@ find: FindPanel,
 theme: Theme = theme_module.basic16,
 
 focus: Focus = .tree,
+/// LiteIDE's "Hide SideBar" (Alt+0) toggles this.
+tree_visible: bool = true,
 should_quit: bool = false,
 /// Set by the first Ctrl+Q while there are unsaved changes or a running
 /// build; a second Ctrl+Q quits.
@@ -67,7 +69,7 @@ fn nextFocus(self: App) Focus {
         .tree => .editor,
         .editor => if (self.find.visible) .find else .output,
         .find => .output,
-        .output => .tree,
+        .output => if (self.tree_visible) .tree else .editor,
     };
 }
 
@@ -142,6 +144,12 @@ fn dispatchKey(self: *App, key: Key) !void {
     if (key.matches(Key.f8, .{})) return self.stopBuild();
     if (key.matches(Key.f4, .{})) return self.jumpToProblem(true);
     if (key.matches(Key.f4, .{ .shift = true })) return self.jumpToProblem(false);
+    // LiteIDE View > Hide SideBar.
+    if (key.matches('0', .{ .alt = true })) {
+        self.tree_visible = !self.tree_visible;
+        if (!self.tree_visible and self.focus == .tree) self.focus = .editor;
+        return;
+    }
     if (key.matches(Key.f6, .{})) {
         self.focus = self.nextFocus();
         return;
@@ -416,11 +424,13 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     const output_height: u16 = @min(12, content_height / 3);
     const find_height: u16 = if (self.find.visible) self.find.height() + 2 else 0;
     const editor_height: u16 = content_height -| output_height -| find_height;
-    const tree_width: u16 = @min(32, win.width / 4);
+    const tree_width: u16 = if (self.tree_visible) @min(32, win.width / 4) else 0;
     const editor_width: u16 = win.width -| tree_width;
 
-    const tree_win = self.panel(win, 0, 0, tree_width, content_height, " Files ", .tree);
-    self.tree.draw(tree_win, self.theme, self.focus == .tree);
+    if (self.tree_visible) {
+        const tree_win = self.panel(win, 0, 0, tree_width, content_height, " Files ", .tree);
+        self.tree.draw(tree_win, self.theme, self.focus == .tree);
+    }
 
     const editor_title = try std.fmt.allocPrint(arena, " {s}{s} ", .{
         self.editor.displayName(),

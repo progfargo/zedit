@@ -23,6 +23,7 @@ downloaded by `zig build`.
 | Key | Where | Action |
 |---|---|---|
 | F6 | anywhere | move the focus to the next panel |
+| Alt+0 | anywhere | hide / show the file tree (LiteIDE's Hide SideBar) |
 | Ctrl+B, F7 | anywhere | `zig build` |
 | Ctrl+R, Ctrl+F7 | anywhere | `zig build run`; a running command is stopped first |
 | Ctrl+T | anywhere | `zig build test` |
