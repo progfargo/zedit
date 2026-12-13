@@ -163,6 +163,10 @@ pub const menus = [_]Menu{
         act(.build_and_run),
         act(.@"test"),
     } },
+    .{ .title = "Bac&kup", .entries = &.{
+        act(.backup_options),
+        act(.take_backup),
+    } },
     .{ .title = "&Help", .entries = &.{
         act(.about),
     } },

@@ -78,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
     app.file_search.waker = .{ .context = &loop, .wake = wakeLoop };
     app.quick_open.finder.waker = .{ .context = &loop, .wake = wakeLoop };
     app.watcher.waker = .{ .context = &loop, .wake = wakeLoop };
+    app.backup.waker = .{ .context = &loop, .wake = wakeLoop };
     app.build_menu.lister.waker = .{ .context = &loop, .wake = wakeLoop };
     for (&app.lsp_clients.values) |*client| client.waker = .{ .context = &loop, .wake = wakeLoop };
     app.search_panel.setClipboard(&app.clipboard);
@@ -92,6 +93,11 @@ pub fn main(init: std.process.Init) !void {
 
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    // Terminals that do not report their size in band (mode 2048) are
+    // asked for it on SIGWINCH.
+    const signal_resize = !vx.state.in_band_resize;
+    if (signal_resize) try loop.installResizeHandler();
+    defer if (signal_resize) loop.uninstallResizeHandler();
 
     // Pastes arrive as one event, so newlines in them are not Enter presses.
     vx.setPasteAllocator(gpa);
@@ -162,6 +168,7 @@ test {
     _ = @import("InputDialog.zig");
     _ = @import("file_icons.zig");
     _ = @import("wrap.zig");
+    _ = @import("Backup.zig");
     _ = @import("menu_box.zig");
     _ = @import("BuildMenu.zig");
     _ = @import("LspClient.zig");

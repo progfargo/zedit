@@ -43,7 +43,7 @@ Keyboard.
 | Key | Where | Action |
 |---|---|---|
 | F10 | anywhere | select the menu bar |
-| Alt+F, E, I, V, T, B, H | anywhere | open the File, Edit, Find, View, Tools, Build or Help menu (a panel's own Alt keys come first) |
+| Alt+F, E, I, V, T, B, K, H | anywhere | open the File, Edit, Find, View, Tools, Build, Backup or Help menu (a panel's own Alt keys come first) |
 | ← → | menu bar | previous / next menu |
 | ↑ ↓ Home End, a letter | menu | choose an item; a letter selects the next item starting with it |
 | Enter, → / ← | menu | run the item or open its submenu / close the submenu |
@@ -353,6 +353,24 @@ Keyboard.
   adds `-Doptimize=safe`, `fast` or `small` to every `zig build`. Debug
   adds nothing, so a `build.zig` without `standardOptimizeOption` still
   builds.
+- **Backups:** Backup > Take Backup writes the project folder (the open
+  folder holding the current file, or else the one selected in the folder
+  view) to `~/backups/<yyyy-MM-dd_hh-mm>/<folder>.tar.gz`, in local time,
+  without asking; a second backup in the same minute gets `-2`, `-3` and
+  so on. It runs in the background and the output reports the archive's
+  path, what went in and what was left out; files that cannot be read are
+  listed and left out. Links are stored as links, and the backups folder
+  is never put into its own archive. What to leave out is listed in
+  `.backupignore` in the project folder, one pattern per line as in
+  `.gitignore`: `#` starts a comment, a trailing `/` matches folders, a
+  pattern with a `/` at its start or inside is matched from the project
+  folder and any other against names at every depth, and `*`, `?` and
+  `**` are wildcards (`!` is not supported). Backup > Backup Options opens
+  the file, writing it first when there is none with suggestions found in
+  the folder: what a build or a tool makes again, such as `.zig-cache/`,
+  `zig-out/` and `zig-pkg/`, `node_modules/`, Cargo's `target/`, Python
+  caches and environments, object files and editors' swap files. `.git` is
+  kept. Without the file, Take Backup leaves out the same suggestions.
 - **Dialogs and message boxes** open in the middle of the screen.
 - **Syntax highlighting:** from the language server's semantic tokens. A
   server starts when the first file of its language is opened, in the open
@@ -488,6 +506,7 @@ Keyboard.
   programs.
 - **Watching files:** paths are checked every half second rather than
   reported by the system.
+- **Backup menu:** an addition; it has no counterpart.
 
 ## Roadmap
 

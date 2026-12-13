@@ -40,6 +40,7 @@ const ContextMenu = @import("ContextMenu.zig");
 const InputDialog = @import("InputDialog.zig");
 const FileOps = @import("FileOps.zig");
 const mouse = @import("mouse.zig");
+const Backup = @import("Backup.zig");
 const wrap = @import("wrap.zig");
 const syntax = @import("syntax.zig");
 const theme_module = @import("theme.zig");
@@ -96,6 +97,7 @@ path_purpose: PathPurpose = .new_file,
 path_editor: ?*Editor = null,
 path_then: Then = .none,
 watcher: FileWatcher,
+backup: Backup,
 /// Open files changed on disk, waiting to be checked
 /// (FileManager::m_changedFiles); owned.
 disk_changes: std.ArrayList([]u8) = .empty,
@@ -417,6 +419,7 @@ pub fn init(allocator: Allocator, io: std.Io) !App {
         .search_panel = search_panel,
         .path_prompt = PathPrompt.init(allocator, io),
         .watcher = FileWatcher.init(allocator, io),
+        .backup = Backup.init(allocator, io),
         .build_menu = BuildMenu.init(allocator, io),
         .lsp_clients = .init(.{
             .zls = LspClient.init(allocator, io, "zls"),
@@ -448,6 +451,7 @@ pub fn deinit(self: *App) void {
     self.search_panel.deinit();
     self.path_prompt.deinit();
     self.watcher.deinit();
+    self.backup.stop();
     for (self.disk_changes.items) |path| self.allocator.free(path);
     self.disk_changes.deinit(self.allocator);
     for (self.history.items) |location| self.allocator.free(location.path);
@@ -493,6 +497,7 @@ pub fn shutdown(self: *App) void {
     self.file_search.stop();
     self.quick_open.finder.stop();
     self.watcher.stop();
+    self.backup.stop();
 }
 
 /// Settings every editor gets, including ones opened later.
@@ -1518,6 +1523,121 @@ fn continueCloseQueue(self: *App) !void {
 }
 
 // ---------------------------------------------------------------------------
+// Backups
+// ---------------------------------------------------------------------------
+
+/// The folder a backup is of: the open folder holding the current file,
+/// else the folder selected in the folder view. A real path, owned.
+fn backupRoot(self: *App) !?[:0]u8 {
+    const cwd = std.Io.Dir.cwd();
+    if (self.editor.path) |path| {
+        const file = cwd.realPathFileAlloc(self.io, path, self.allocator) catch null;
+        defer if (file) |f| self.allocator.free(f);
+        if (file) |real_file| {
+            var best: ?[:0]u8 = null;
+            for (self.tree.roots.items) |root| {
+                const real_root = cwd.realPathFileAlloc(self.io, root.path, self.allocator) catch continue;
+                const inside = std.mem.startsWith(u8, real_file, real_root) and real_file.len > real_root.len and
+                    (real_file[real_root.len] == '/' or std.mem.eql(u8, real_root, "/"));
+                if (inside and (best == null or real_root.len > best.?.len)) {
+                    if (best) |old| self.allocator.free(old);
+                    best = real_root;
+                } else {
+                    self.allocator.free(real_root);
+                }
+            }
+            if (best) |root| return root;
+        }
+    }
+    const index = self.tree.selectedFolder() orelse return null;
+    return try cwd.realPathFileAlloc(self.io, self.tree.roots.items[index].path, self.allocator);
+}
+
+/// Backup > Backup Options: opens the folder's `.backupignore`, writing
+/// the suggested patterns to it first when there is none.
+fn showBackupOptions(self: *App) !void {
+    const root = try self.backupRoot() orelse {
+        return self.showMessage("Backup Options", "Open a folder to back it up.");
+    };
+    defer self.allocator.free(root);
+    const path = try std.fs.path.join(self.allocator, &.{ root, Backup.config_name });
+    defer self.allocator.free(path);
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.statFile(self.io, path, .{})) |_| {} else |err| switch (err) {
+        error.FileNotFound => {
+            const text = try Backup.suggest(self.allocator, self.io, root);
+            defer self.allocator.free(text);
+            const file = try cwd.createFile(self.io, path, .{ .exclusive = true });
+            defer file.close(self.io);
+            try file.writeStreamingAll(self.io, text);
+            self.output.print(.info, "Wrote {s} with the suggested patterns; edit and save it to change them.", .{path});
+            self.refreshTree();
+        },
+        else => return err,
+    }
+    _ = try self.openFile(path);
+}
+
+/// Backup > Take Backup: the folder, less what its `.backupignore` (or the
+/// suggestions) leave out, to `~/backups/<date>_<hh-mm>/<folder>.tar.gz`
+/// in the background.
+fn takeBackup(self: *App) !void {
+    self.bottom = .output;
+    if (self.backup.running()) {
+        self.output.print(.err, "A backup is being taken; wait for it to finish.", .{});
+        return;
+    }
+    const root = try self.backupRoot() orelse {
+        return self.showMessage("Take Backup", "Open a folder to back it up.");
+    };
+    defer self.allocator.free(root);
+    if (self.home_dir.len == 0) {
+        self.output.print(.err, "Backup: the home folder is not known (HOME is not set).", .{});
+        return;
+    }
+    var from_file = false;
+    var patterns = try Backup.loadPatterns(self.allocator, self.io, root, &from_file);
+    errdefer patterns.deinit(self.allocator);
+    const backups = try std.fs.path.join(self.allocator, &.{ self.home_dir, "backups" });
+    defer self.allocator.free(backups);
+    const time = try FileOps.localTimeString(self.allocator, self.io, self.tz_env, std.Io.Timestamp.now(self.io, .real).toSeconds());
+    defer self.allocator.free(time);
+    const dest = Backup.destination(self.allocator, self.io, backups, time, std.fs.path.basename(root)) catch |err| {
+        self.output.print(.err, "Backup: cannot make a folder in {s}: {s}", .{ backups, @errorName(err) });
+        patterns.deinit(self.allocator);
+        return;
+    };
+    // The backups themselves, when they are inside the folder.
+    const backups_real = std.Io.Dir.cwd().realPathFileAlloc(self.io, backups, self.allocator) catch null;
+    defer if (backups_real) |path| self.allocator.free(path);
+    if (from_file) {
+        self.output.print(.info, "Backing up {s} to {s}, leaving out what {s} lists...", .{ root, dest, Backup.config_name });
+    } else {
+        self.output.print(.info, "Backing up {s} to {s}; there is no {s}, so the suggested files are left out (Backup > Backup Options shows them)...", .{ root, dest, Backup.config_name });
+    }
+    self.backup.start(root, patterns, backups_real, dest) catch |err| {
+        self.output.print(.err, "Backup could not start: {s}", .{@errorName(err)});
+        return;
+    };
+}
+
+fn pollBackup(self: *App) void {
+    const result = self.backup.poll() orelse return;
+    defer result.deinit(self.allocator);
+    for (result.problems) |problem| {
+        self.output.print(.warning, "Not backed up: {s}: {s}", .{ problem.path, problem.reason });
+    }
+    if (result.err) |err| {
+        self.output.print(.err, "Backup failed: {s}", .{@errorName(err)});
+        return;
+    }
+    const stats = result.stats;
+    self.output.print(.info, "Backup written: {s} ({d} files, {d} folders, {d} links; {d} left out; {Bi:.1} from {Bi:.1})", .{
+        result.dest, stats.files, stats.folders, stats.links, stats.left_out, stats.archive_bytes, stats.bytes,
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Menus
 // ---------------------------------------------------------------------------
 
@@ -1660,6 +1780,8 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
         .build_and_run => try self.startBuild(.run),
         .@"test" => try self.startBuild(.@"test"),
 
+        .backup_options => try self.showBackupOptions(),
+        .take_backup => try self.takeBackup(),
         .about => self.prompt = .about,
         .undo,
         .redo,
@@ -3563,6 +3685,7 @@ pub fn pollBuild(self: *App) void {
     self.pollWatcher() catch |err| {
         self.output.print(.err, "Watching files failed: {s}", .{@errorName(err)});
     };
+    self.pollBackup();
     self.afterEvent();
 }
 

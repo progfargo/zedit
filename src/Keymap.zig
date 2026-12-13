@@ -77,6 +77,9 @@ pub const Command = enum {
     next_error,
     previous_error,
 
+    backup_options,
+    take_backup,
+
     about,
 
     /// The optimize mode a command picks, for the Build > Optimize items.
@@ -183,6 +186,8 @@ pub const Command = enum {
             .@"test" => "Test",
             .next_error => "Next Error",
             .previous_error => "Previous Error",
+            .backup_options => "Backup Options...",
+            .take_backup => "Take Backup",
             .about => "About zedit",
         };
     }
@@ -252,6 +257,8 @@ pub const Command = enum {
             .optimize_release_fast,
             .optimize_release_small,
             .clear_output,
+            .backup_options,
+            .take_backup,
             .about,
             => "",
         };
