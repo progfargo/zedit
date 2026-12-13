@@ -5,3 +5,6 @@ zig-out/
 # Zig 0.17 downloads dependencies into this folder inside the project.
 # It can always be recreated from the url + hash in build.zig.zon.
 zig-pkg/
+
+# The backup program: local paths, not part of the app
+backup/
