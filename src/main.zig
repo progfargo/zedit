@@ -55,6 +55,7 @@ pub fn main(init: std.process.Init) !void {
     defer loop.stop();
     app.runner.waker = .{ .context = &loop, .wake = wakeLoop };
     app.file_search.waker = .{ .context = &loop, .wake = wakeLoop };
+    app.quick_open.finder.waker = .{ .context = &loop, .wake = wakeLoop };
     app.search_panel.setClipboard(&app.clipboard);
     app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
     app.find.setClipboard(&app.clipboard);
@@ -75,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
     app.find.find_field.width_method = vx.caps.unicode;
     app.find.replace_field.width_method = vx.caps.unicode;
     app.quick_open.input.width_method = vx.caps.unicode;
+    app.quick_open.width_method = vx.caps.unicode;
     app.path_prompt.input.width_method = vx.caps.unicode;
     app.search_panel.setWidthMethod(vx.caps.unicode);
 
@@ -124,4 +126,5 @@ test {
     _ = @import("SearchPanel.zig");
     _ = @import("FileTree.zig");
     _ = @import("PathPrompt.zig");
+    _ = @import("FileFinder.zig");
 }

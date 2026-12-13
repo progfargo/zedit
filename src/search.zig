@@ -195,6 +195,21 @@ fn regexReplace(allocator: Allocator, re: *Regex, subject: []const u8, after: []
     try out.appendSlice(allocator, subject[copied..]);
 }
 
+/// QString::contains(needle, Qt::CaseInsensitive).
+pub fn containsFolded(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    var at: usize = 0;
+    while (at < haystack.len) : (at += charLen(haystack, at)) {
+        if (foldedMatch(haystack, at, needle) != null) return true;
+    }
+    return false;
+}
+
+/// QString::startsWith(prefix, Qt::CaseInsensitive).
+pub fn startsWithFolded(text: []const u8, prefix: []const u8) bool {
+    return prefix.len == 0 or foldedMatch(text, 0, prefix) != null;
+}
+
 /// End of `needle` matched case-insensitively at `start`, comparing simple
 /// case foldings character by character.
 fn foldedMatch(line: []const u8, start: usize, needle: []const u8) ?usize {

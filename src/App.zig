@@ -149,7 +149,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .runner = BuildRunner.init(allocator, io),
         .clipboard = Clipboard.init(allocator),
         .find = FindPanel.init(allocator),
-        .quick_open = QuickOpen.init(allocator),
+        .quick_open = QuickOpen.init(allocator, io),
         .file_search = FileSearch.init(allocator, io),
         .search_panel = search_panel,
         .path_prompt = PathPrompt.init(allocator),
@@ -187,6 +187,7 @@ pub fn deinit(self: *App) void {
 pub fn shutdown(self: *App) void {
     self.runner.shutdown();
     self.file_search.stop();
+    self.quick_open.finder.stop();
 }
 
 /// Settings every editor gets, including ones opened later.
@@ -256,6 +257,13 @@ fn dispatchKey(self: *App, key: Key) !void {
         switch (try self.quick_open.handleKey(key)) {
             .none => {},
             .close => self.quick_open.hide(),
+            // QuickOpenFiles::selected: the popup stays if the file cannot
+            // be opened.
+            .open_file => |path| {
+                const copy = try self.allocator.dupe(u8, path);
+                defer self.allocator.free(copy);
+                if (try self.openFile(copy)) self.quick_open.hide();
+            },
             .go_to_line => |line| {
                 self.quick_open.hide();
                 // QuickOpenLines::selected
@@ -305,7 +313,9 @@ fn dispatchKey(self: *App, key: Key) !void {
     // Previous Shift+F3 (GNOME: Ctrl+Shift+G), Replace Ctrl+H (GNOME and
     // Windows; legacy terminals send it as Backspace), Escape closes.
     // LiteIDE liteeditor: Go to Line "Ctrl+L", through Quick Open.
-    if (key.matches('l', .{ .ctrl = true })) return self.quick_open.showLines(self.editor.lineCount());
+    // LiteIDE: QuickOpen "Ctrl+P"; Go to Line "Ctrl+L" is Quick Open with ':'.
+    if (key.matches('p', .{ .ctrl = true })) return self.showQuickOpen(.files);
+    if (key.matches('l', .{ .ctrl = true })) return self.showQuickOpen(.lines);
     // LiteIDE File Search "Ctrl+Shift+F" (legacy terminals send it as
     // Ctrl+F; Alt+2 then Alt+N reaches the form too).
     if (key.matches('f', .{ .ctrl = true, .shift = true })) return self.showFileSearch();
@@ -321,7 +331,7 @@ fn dispatchKey(self: *App, key: Key) !void {
     switch (self.focus) {
         .tree => switch (try self.tree.handleKey(self.io, key)) {
             .none => {},
-            .open_file => |path| try self.openFile(path),
+            .open_file => |path| _ = try self.openFile(path),
         },
         .editor => try self.editor.handleKey(key),
         .find => switch (try self.find.handleKey(key)) {
@@ -347,6 +357,25 @@ fn dispatchKey(self: *App, key: Key) !void {
             },
         },
     }
+}
+
+fn showQuickOpen(self: *App, filter: QuickOpen.Filter) !void {
+    var open_paths: std.ArrayList([]const u8) = .empty;
+    defer open_paths.deinit(self.allocator);
+    for (self.editors.items) |editor| {
+        if (editor.path) |path| try open_paths.append(self.allocator, path);
+    }
+    // QuickOpenFiles::startFindThread: the open file's folder, then the
+    // project folders.
+    var folders: std.ArrayList([]const u8) = .empty;
+    defer folders.deinit(self.allocator);
+    if (self.editorDir()) |dir| try folders.append(self.allocator, dir);
+    try folders.append(self.allocator, self.tree.root.path);
+    try self.quick_open.show(filter, .{
+        .line_count = self.editor.lineCount(),
+        .open_paths = open_paths.items,
+        .folders = folders.items,
+    });
 }
 
 fn showBottom(self: *App, bottom: Bottom) void {
@@ -822,7 +851,7 @@ fn writePath(self: *App) !void {
             file.close(self.io);
             self.path_prompt.hide();
             self.refreshTree();
-            try self.openFile(path);
+            _ = try self.openFile(path);
         },
         .save_as => {
             const editor = self.path_editor.?;
@@ -852,17 +881,19 @@ fn refreshTree(self: *App) void {
     };
 }
 
-fn openFile(self: *App, path: []const u8) !void {
+/// Returns false if the file could not be opened.
+fn openFile(self: *App, path: []const u8) !bool {
     const already_open = try self.findEditor(path) != null;
-    if (!try self.openTab(path, true)) return;
+    if (!try self.openTab(path, true)) return false;
     self.focus = .editor;
-    if (already_open) return;
+    if (already_open) return true;
     self.output.print(.info, "Opened {s} ({d} lines, {s}, {s})", .{
         path,
         self.editor.rope.lineCount(),
         self.editor.line_ending.name(),
         self.editor.indent.name(),
     });
+    return true;
 }
 
 /// EditorManager::saveEditor saves only a modified file.
@@ -957,6 +988,9 @@ pub fn pollBuild(self: *App) void {
     };
     self.pollFileSearch() catch |err| {
         self.output.print(.err, "File search: {s}", .{@errorName(err)});
+    };
+    self.quick_open.poll() catch |err| {
+        self.output.print(.err, "Quick Open: {s}", .{@errorName(err)});
     };
 }
 
@@ -1076,7 +1110,7 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     }
 
     if (self.quick_open.visible) {
-        self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
+        try self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme, arena);
     }
     if (self.path_prompt.visible) {
         self.path_prompt.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
