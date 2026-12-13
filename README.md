@@ -214,8 +214,8 @@ Keyboard.
   selected command's keys and Reset All all of them. OK and Apply take
   effect at once; Cancel and Escape drop the changes.
 - **Remembered settings:** the options, the find panel's and File
-  Search's check boxes and each project's build and run arguments (by the
-  folder of its `build.zig`) are kept in `$XDG_CONFIG_HOME/zedit/
+  Search's check boxes and each project's build and run arguments and
+  optimize mode (by the folder of its `build.zig`) are kept in `$XDG_CONFIG_HOME/zedit/
   settings.json` (else `~/.config/zedit/settings.json`), written when the
   options are applied and when zedit quits. A file that cannot be read is
   reported and the defaults used.
@@ -344,10 +344,15 @@ Keyboard.
   steps of the project's build (`zig build -l`, with the build arguments) with their descriptions;
   the default step, or the step run last, is selected. Enter runs the step
   like the build keys do, except that it does not stop a running command.
-  Build arguments (such as `-Doptimize=ReleaseFast`) are added to every
+  Build arguments (such as `-Dtarget=x86_64-windows`) are added to every
   `zig build`; run arguments are passed to the program after `--` when the
   step is `run`, including Ctrl+R. Arguments are split at spaces, double
   quotes group, and three double quotes in a row stand for one.
+- **Optimize mode:** Build > Optimize picks Debug, Release Safe, Release
+  Fast or Release Small for the current file's project; a release mode
+  adds `-Doptimize=safe`, `fast` or `small` to every `zig build`. Debug
+  adds nothing, so a `build.zig` without `standardOptimizeOption` still
+  builds.
 - **Dialogs and message boxes** open in the middle of the screen.
 - **Syntax highlighting:** from the language server's semantic tokens. A
   server starts when the first file of its language is opened, in the open
@@ -430,8 +435,8 @@ Keyboard.
   changed.
 - **Building:** the build popup takes the place of the Build Configuration
   dialog and lists the steps from the project's `build.zig` instead of a
-  build definition file; only the build and run arguments can be
-  configured.
+  build definition file; only the build and run arguments and the
+  optimize mode can be configured.
 - **Find and replace:** a regular expression's empty matches are skipped
   instead of keeping Find Next in place and making Replace All run forever.
 - **File Search:** the filter list starts with `*.zig;*.zon` instead of

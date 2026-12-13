@@ -143,6 +143,8 @@ settings_path: ?[]u8 = null,
 project_args: std.ArrayList(ProjectArgs) = .empty,
 /// The project whose arguments the build popup holds; owned.
 build_project: ?[]u8 = null,
+/// The build project's Build > Optimize mode.
+build_optimize: std.builtin.Optimize = .debug,
 /// The files Close All Files has yet to close; they are the first tabs.
 close_all_remaining: usize = 0,
 /// The tab Save All Files goes on with after a Save As.
@@ -357,11 +359,13 @@ const Location = struct {
     state: Editor.ViewState,
 };
 
-/// A project's build and run arguments, by the folder of its `build.zig`.
+/// A project's build and run arguments and optimize mode, by the folder of
+/// its `build.zig`.
 const ProjectArgs = struct {
     folder: []u8,
     build_args: []u8,
     run_args: []u8,
+    optimize: std.builtin.Optimize = .debug,
 
     fn deinit(args: ProjectArgs, allocator: Allocator) void {
         allocator.free(args.folder);
@@ -1568,6 +1572,21 @@ fn updateMenuState(self: *App) void {
         disabled.insert(.@"test");
     }
     if (!self.runner.running) disabled.insert(.stop_action);
+    // The current file's project's mode.
+    if (self.editorDir()) |folder| {
+        self.selectBuildProject(folder) catch {};
+        checked.insert(switch (self.build_optimize) {
+            .debug => .optimize_debug,
+            .safe => .optimize_release_safe,
+            .fast => .optimize_release_fast,
+            .small => .optimize_release_small,
+        });
+    } else {
+        disabled.insert(.optimize_debug);
+        disabled.insert(.optimize_release_safe);
+        disabled.insert(.optimize_release_fast);
+        disabled.insert(.optimize_release_small);
+    }
     if (!self.tree_visible) checked.insert(.hide_sidebar);
     checked.insert(if (self.bottom == .output) .build_output else .search_result);
     self.menu_bar.disabled = disabled;
@@ -1630,6 +1649,11 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
         .go_to_definition => try self.goToDefinition(),
 
         .build_configuration => try self.showBuildMenu(),
+        .optimize_debug, .optimize_release_safe, .optimize_release_fast, .optimize_release_small => {
+            const folder = self.editorDir() orelse return;
+            try self.selectBuildProject(folder);
+            self.build_optimize = command.optimizeMode().?;
+        },
         .stop_action => try self.stopBuild(),
         .clear_output => self.output.clear(),
         .build => try self.startBuild(.build),
@@ -1807,7 +1831,7 @@ pub fn loadSettings(self: *App, xdg_config_home: ?[]const u8, home: ?[]const u8)
         errdefer self.allocator.free(build_args);
         const run_args = try self.allocator.dupe(u8, args.run_args);
         errdefer self.allocator.free(run_args);
-        try self.project_args.append(self.allocator, .{ .folder = folder, .build_args = build_args, .run_args = run_args });
+        try self.project_args.append(self.allocator, .{ .folder = folder, .build_args = build_args, .run_args = run_args, .optimize = args.optimize });
     }
     var invalid: std.ArrayList(u8) = .empty;
     defer invalid.deinit(self.allocator);
@@ -1824,7 +1848,7 @@ pub fn saveSettings(self: *App) !void {
     const arena = arena_state.allocator();
     const build = try arena.alloc(Settings.BuildArgs, self.project_args.items.len);
     for (self.project_args.items, build) |args, *out| {
-        out.* = .{ .folder = args.folder, .build_args = args.build_args, .run_args = args.run_args };
+        out.* = .{ .folder = args.folder, .build_args = args.build_args, .run_args = args.run_args, .optimize = args.optimize };
     }
     try Settings.save(self.allocator, self.io, path, .{
         .editor = self.editor_options,
@@ -1880,10 +1904,12 @@ fn selectBuildProject(self: *App, folder: []const u8) !void {
     self.build_project = project;
     var build_args: []const u8 = "";
     var run_args: []const u8 = "";
+    self.build_optimize = .debug;
     for (self.project_args.items) |args| {
         if (std.mem.eql(u8, args.folder, project)) {
             build_args = args.build_args;
             run_args = args.run_args;
+            self.build_optimize = args.optimize;
         }
     }
     _ = try self.build_menu.build_args.setText(build_args);
@@ -1904,16 +1930,17 @@ fn storeBuildArgs(self: *App) !void {
         self.allocator.free(args.run_args);
         args.build_args = new_build;
         args.run_args = new_run;
+        args.optimize = self.build_optimize;
         return;
     }
-    if (build_args.len == 0 and run_args.len == 0) return;
+    if (build_args.len == 0 and run_args.len == 0 and self.build_optimize == .debug) return;
     const folder = try self.allocator.dupe(u8, project);
     errdefer self.allocator.free(folder);
     const new_build = try self.allocator.dupe(u8, build_args);
     errdefer self.allocator.free(new_build);
     const new_run = try self.allocator.dupe(u8, run_args);
     errdefer self.allocator.free(new_run);
-    try self.project_args.append(self.allocator, .{ .folder = folder, .build_args = new_build, .run_args = new_run });
+    try self.project_args.append(self.allocator, .{ .folder = folder, .build_args = new_build, .run_args = new_run, .optimize = self.build_optimize });
 }
 
 /// View > Hide SideBar.
@@ -3462,6 +3489,13 @@ fn launch(self: *App, command: BuildCommand) !void {
         .step => self.build_step.items,
     };
     if (step.len > 0) try argv.append(self.allocator, step);
+    // Debug is zig build's default; asking for it would fail with a
+    // build.zig that has no optimize option.
+    if (self.build_optimize != .debug) {
+        try argv.append(self.allocator, switch (self.build_optimize) {
+            inline else => |mode| "-Doptimize=" ++ @tagName(mode),
+        });
+    }
     try argv.split(self.allocator, self.build_menu.build_args.value());
     // The run arguments go to the program, as TARGETARGS does in LiteIDE's
     // Run action.

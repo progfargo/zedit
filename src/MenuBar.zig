@@ -149,6 +149,12 @@ pub const menus = [_]Menu{
     } },
     .{ .title = "&Build", .entries = &.{
         act(.build_configuration),
+        sub("Optimize", &.{
+            act(.optimize_debug),
+            act(.optimize_release_safe),
+            act(.optimize_release_fast),
+            act(.optimize_release_small),
+        }),
         sep,
         act(.stop_action),
         act(.clear_output),
@@ -608,9 +614,12 @@ test "disabled items are skipped and do not run" {
     var bar: MenuBar = .{};
     bar.disabled.insert(.stop_action);
     bar.open(5); // Build
+    _ = press(&bar, Key.down, .{}); // Optimize
     _ = press(&bar, Key.down, .{});
     try testing.expectEqual(Command.clear_output, menus[5].entries[bar.item].action.command);
     bar.disabled.insert(.build_configuration);
+    // A submenu whose items are all disabled is skipped too.
+    inline for (.{ .optimize_debug, .optimize_release_safe, .optimize_release_fast, .optimize_release_small }) |command| bar.disabled.insert(command);
     bar.open(5);
     try testing.expectEqual(Command.clear_output, menus[5].entries[bar.item].action.command);
 }

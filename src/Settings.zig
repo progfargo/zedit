@@ -81,6 +81,9 @@ pub const BuildArgs = struct {
     folder: []const u8,
     build_args: []const u8 = "",
     run_args: []const u8 = "",
+    /// Build > Optimize; debug passes no option, so a `build.zig` without
+    /// `standardOptimizeOption` still builds.
+    optimize: std.builtin.Optimize = .debug,
 };
 
 /// The file's contents.
@@ -189,7 +192,7 @@ test "settings survive a save and a load" {
     var stored: Stored = .{
         .editor = .{ .auto_indent = false, .completion_prefix_length = 3 },
         .find = .{ .regex = true },
-        .build = &.{.{ .folder = "/p", .build_args = "-Doptimize=ReleaseFast", .run_args = "\"a b\"" }},
+        .build = &.{.{ .folder = "/p", .build_args = "-Dcpu=baseline", .run_args = "\"a b\"", .optimize = .fast }},
         .keys = try changedKeys(arena, &keymap),
     };
     stored.editor.auto_braces.paren = false;
@@ -204,6 +207,7 @@ test "settings survive a save and a load" {
     try testing.expectEqual(3, value.editor.completion_prefix_length);
     try testing.expect(value.find.regex);
     try testing.expectEqualStrings("\"a b\"", value.build[0].run_args);
+    try testing.expectEqual(std.builtin.Optimize.fast, value.build[0].optimize);
 
     var loaded: Keymap = .default;
     try applyKeys(&loaded, value.keys, null, testing.allocator);

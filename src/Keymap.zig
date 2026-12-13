@@ -65,6 +65,10 @@ pub const Command = enum {
     quick_open_symbol,
 
     build_configuration,
+    optimize_debug,
+    optimize_release_safe,
+    optimize_release_fast,
+    optimize_release_small,
     stop_action,
     clear_output,
     build,
@@ -74,6 +78,17 @@ pub const Command = enum {
     previous_error,
 
     about,
+
+    /// The optimize mode a command picks, for the Build > Optimize items.
+    pub fn optimizeMode(command: Command) ?std.builtin.Optimize {
+        return switch (command) {
+            .optimize_debug => .debug,
+            .optimize_release_safe => .safe,
+            .optimize_release_fast => .fast,
+            .optimize_release_small => .small,
+            else => null,
+        };
+    }
 
     /// Where a command's keys work: everywhere, or in the editor (other
     /// panels keep the key for themselves).
@@ -157,6 +172,10 @@ pub const Command = enum {
             .quick_open_file => "Quick Open File",
             .quick_open_symbol => "Quick Open Symbol",
             .build_configuration => "Build Configuration...",
+            .optimize_debug => "Debug",
+            .optimize_release_safe => "Release Safe",
+            .optimize_release_fast => "Release Fast",
+            .optimize_release_small => "Release Small",
             .stop_action => "Stop Action",
             .clear_output => "Clear Output",
             .build => "Build",
@@ -228,6 +247,10 @@ pub const Command = enum {
             .close_all_folders,
             .options,
             .build_configuration,
+            .optimize_debug,
+            .optimize_release_safe,
+            .optimize_release_fast,
+            .optimize_release_small,
             .clear_output,
             .about,
             => "",
