@@ -1,4 +1,4 @@
-//! Runs `zig build` steps as a child process without blocking the UI.
+//! Runs a build command as a child process without blocking the UI.
 //!
 //! A background task reads the child's output into `pending` and records the
 //! exit status; the UI thread collects both with `poll`. The task never waits
@@ -16,20 +16,6 @@ const File = std.Io.File;
 const Child = std.process.Child;
 
 const BuildRunner = @This();
-
-pub const Command = enum {
-    build,
-    run,
-    @"test",
-
-    pub fn argv(command: Command) []const []const u8 {
-        return switch (command) {
-            .build => &.{ "zig", "build" },
-            .run => &.{ "zig", "build", "run" },
-            .@"test" => &.{ "zig", "build", "test" },
-        };
-    }
-};
 
 pub const Result = union(enum) {
     term: Child.Term,
@@ -88,8 +74,8 @@ pub fn shutdown(self: *BuildRunner) void {
     self.running = false;
 }
 
-/// Starts `zig build` with the given step in `cwd`.
-pub fn start(self: *BuildRunner, command: Command, cwd: []const u8) !void {
+/// Starts `argv` in `cwd`.
+pub fn start(self: *BuildRunner, argv: []const []const u8, cwd: []const u8) !void {
     std.debug.assert(!self.running);
     const io = self.io;
 
@@ -97,7 +83,7 @@ pub fn start(self: *BuildRunner, command: Command, cwd: []const u8) !void {
     switch (builtin.os.tag) {
         .windows => {
             self.child = try std.process.spawn(io, .{
-                .argv = command.argv(),
+                .argv = argv,
                 .cwd = .{ .path = cwd },
                 .stdin = .pipe,
                 .stdout = .pipe,
@@ -117,7 +103,7 @@ pub fn start(self: *BuildRunner, command: Command, cwd: []const u8) !void {
             defer write_end.close(io);
 
             self.child = try std.process.spawn(io, .{
-                .argv = command.argv(),
+                .argv = argv,
                 .cwd = .{ .path = cwd },
                 .stdin = .pipe,
                 .stdout = .{ .file = write_end },

@@ -27,6 +27,7 @@ const SearchPanel = @import("SearchPanel.zig");
 const Regex = @import("Regex.zig");
 const PathPrompt = @import("PathPrompt.zig");
 const FileWatcher = @import("FileWatcher.zig");
+const BuildMenu = @import("BuildMenu.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -93,14 +94,29 @@ history_position: usize = 0,
 /// While quitting: the next editor to ask about.
 quit_next: usize = 0,
 
-build_command: BuildRunner.Command = .build,
+/// The build popup (Alt+B): steps and arguments.
+build_menu: BuildMenu,
+/// The running command and its command line as shown.
+build_command: BuildCommand = .build,
+build_line: std.ArrayList(u8) = .empty,
 /// Started once the running command has stopped (LiteIDE's "killold").
-queued_command: ?BuildRunner.Command = null,
+queued_command: ?BuildCommand = null,
+/// The step of a `.step` command; owned.
+build_step: std.ArrayList(u8) = .empty,
 build_started: std.Io.Timestamp = undefined,
 /// Scratch buffer for output collected from the runner.
 build_output: std.ArrayList(u8) = .empty,
 
 pub const Bottom = enum { output, search };
+
+/// What a build key or the build popup runs: `zig build` with a step.
+const BuildCommand = enum {
+    build,
+    run,
+    @"test",
+    /// The step in `build_step`, chosen in the build popup.
+    step,
+};
 
 const Prompt = union(enum) {
     /// "Save changes to <file>?" with Save, No and Cancel
@@ -168,6 +184,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .search_panel = search_panel,
         .path_prompt = PathPrompt.init(allocator),
         .watcher = FileWatcher.init(allocator, io),
+        .build_menu = BuildMenu.init(allocator, io),
     };
     try app.editors.append(allocator, editor);
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
@@ -197,6 +214,9 @@ pub fn deinit(self: *App) void {
     self.search_files.deinit(self.allocator);
     self.search_matches.deinit(self.allocator);
     self.build_output.deinit(self.allocator);
+    self.build_menu.deinit();
+    self.build_line.deinit(self.allocator);
+    self.build_step.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -204,6 +224,7 @@ pub fn deinit(self: *App) void {
 /// runner wakes the loop.
 pub fn shutdown(self: *App) void {
     self.runner.shutdown();
+    self.build_menu.lister.shutdown();
     self.file_search.stop();
     self.quick_open.finder.stop();
     self.watcher.stop();
@@ -249,6 +270,12 @@ pub fn handlePaste(self: *App, text: []const u8) void {
         return;
     }
     self.quit_confirmation_pending = false;
+    if (self.build_menu.visible) {
+        self.build_menu.paste(text) catch |err| {
+            self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+        };
+        return;
+    }
     if (self.quick_open.visible) {
         self.quick_open.paste(text) catch |err| {
             self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
@@ -282,6 +309,19 @@ fn dispatchKey(self: *App, key: Key) !void {
             .none => {},
             .cancel => self.cancelPath(),
             .accept => try self.acceptPath(),
+        }
+        return;
+    }
+    if (self.build_menu.visible) {
+        switch (try self.build_menu.handleKey(key)) {
+            .none => {},
+            .close => self.build_menu.hide(),
+            .run => |step| {
+                self.build_step.clearRetainingCapacity();
+                try self.build_step.appendSlice(self.allocator, step);
+                self.build_menu.hide();
+                try self.startBuild(.step);
+            },
         }
         return;
     }
@@ -330,6 +370,8 @@ fn dispatchKey(self: *App, key: Key) !void {
     if (key.matches('r', .{ .ctrl = true }) or key.matches(Key.f7, .{ .ctrl = true })) return self.startBuild(.run);
     if (key.matches('t', .{ .ctrl = true })) return self.startBuild(.@"test");
     if (key.matches(Key.f8, .{})) return self.stopBuild();
+    // LiteIDE's Build menu and Build Configuration have no default key.
+    if (key.matches('b', .{ .alt = true })) return self.build_menu.show(self.tree.root.path);
     if (key.matches(Key.f4, .{})) return self.jumpToProblem(true);
     if (key.matches(Key.f4, .{ .shift = true })) return self.jumpToProblem(false);
     // LiteIDE View > Hide SideBar.
@@ -1106,7 +1148,7 @@ fn continueQuit(self: *App) void {
 /// Follows LiteIDE's LiteBuild::execBuildAction: the output is cleared
 /// first; if a command is running, `run` (BuildAndRun, killold) stops it and
 /// starts afterwards, the others refuse.
-fn startBuild(self: *App, command: BuildRunner.Command) !void {
+fn startBuild(self: *App, command: BuildCommand) !void {
     // LiteBuild shows its output window.
     self.bottom = .output;
     self.output.clear();
@@ -1123,12 +1165,37 @@ fn startBuild(self: *App, command: BuildRunner.Command) !void {
     try self.launch(command);
 }
 
-fn launch(self: *App, command: BuildRunner.Command) !void {
+fn launch(self: *App, command: BuildCommand) !void {
     // Build what is on screen, not what was last saved.
     if (self.editor.modified and self.editor.path != null) try self.save();
 
-    self.output.print(.command, "$ {s}", .{commandLine(command)});
-    self.runner.start(command, self.tree.root.path) catch |err| {
+    var argv: BuildMenu.Argv = .{};
+    defer argv.deinit(self.allocator);
+    try argv.appendSlice(self.allocator, &.{ "zig", "build" });
+    const step: []const u8 = switch (command) {
+        .build => "",
+        .run => "run",
+        .@"test" => "test",
+        .step => self.build_step.items,
+    };
+    if (step.len > 0) try argv.append(self.allocator, step);
+    try argv.split(self.allocator, self.build_menu.build_args.value());
+    // The run arguments go to the program, as TARGETARGS does in LiteIDE's
+    // Run action.
+    if (std.mem.eql(u8, step, "run")) {
+        var program_args: BuildMenu.Argv = .{};
+        defer program_args.deinit(self.allocator);
+        try program_args.split(self.allocator, self.build_menu.run_args.value());
+        if (program_args.list.items.len > 0) {
+            try argv.append(self.allocator, "--");
+            try argv.appendSlice(self.allocator, program_args.list.items);
+        }
+    }
+    self.build_line.clearRetainingCapacity();
+    try self.build_line.print(self.allocator, "{f}", .{argv});
+
+    self.output.print(.command, "$ {s}", .{self.build_line.items});
+    self.runner.start(argv.list.items, self.tree.root.path) catch |err| {
         self.output.print(.err, "Could not start zig: {s}", .{@errorName(err)});
         return;
     };
@@ -1142,14 +1209,6 @@ fn stopBuild(self: *App) !void {
     if (try self.runner.stop()) self.output.print(.warning, "Stopping...", .{});
 }
 
-fn commandLine(command: BuildRunner.Command) []const u8 {
-    return switch (command) {
-        .build => "zig build",
-        .run => "zig build run",
-        .@"test" => "zig build test",
-    };
-}
-
 /// Moves finished output from the runner to the output panel. Called on every
 /// pass through the main loop.
 pub fn pollBuild(self: *App) void {
@@ -1158,6 +1217,9 @@ pub fn pollBuild(self: *App) void {
     };
     self.pollFileSearch() catch |err| {
         self.output.print(.err, "File search: {s}", .{@errorName(err)});
+    };
+    self.build_menu.poll() catch |err| {
+        self.output.print(.err, "Build steps: {s}", .{@errorName(err)});
     };
     self.quick_open.poll() catch |err| {
         self.output.print(.err, "Quick Open: {s}", .{@errorName(err)});
@@ -1180,7 +1242,7 @@ fn pollBuildOrFail(self: *App) !void {
 
     const elapsed_ms = self.build_started.untilNow(self.io, .awake).toMilliseconds();
     const seconds = @as(f64, @floatFromInt(elapsed_ms)) / 1000.0;
-    const name = commandLine(self.build_command);
+    const name = self.build_line.items;
     switch (finished) {
         .term => |term| {
             if (term.success()) {
@@ -1278,7 +1340,7 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
         try self.search_panel.draw(search_win, self.theme, self.focus == .output, arena);
     } else {
         const output_title = if (self.runner.running)
-            try std.fmt.allocPrint(arena, " Output: {s} (running, F8 stops) ", .{commandLine(self.build_command)})
+            try std.fmt.allocPrint(arena, " Output: {s} (running, F8 stops) ", .{self.build_line.items})
         else
             " Output ";
         const output_win = self.panel(win, tree_width, editor_height + find_height, editor_width, output_height, output_title, .output);
@@ -1288,12 +1350,11 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     if (self.quick_open.visible) {
         try self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme, arena);
     }
-    if (self.path_prompt.visible) {
-        self.path_prompt.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
-    }
-    if (self.prompt) |prompt| {
-        try self.drawPrompt(win.child(.{ .x_off = tree_width, .y_off = 0, .width = editor_width, .height = editor_height }), prompt, arena);
-    }
+    // Dialogs and message boxes are centered on the screen.
+    const screen = win.child(.{ .height = content_height });
+    if (self.build_menu.visible) try self.build_menu.draw(screen, self.theme, arena);
+    if (self.path_prompt.visible) self.path_prompt.draw(screen, self.theme);
+    if (self.prompt) |prompt| try self.drawPrompt(screen, prompt, arena);
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
 }

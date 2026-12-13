@@ -32,6 +32,7 @@ downloaded by `zig build`.
 | Ctrl+R, Ctrl+F7 | anywhere | `zig build run`; a running command is stopped first |
 | Ctrl+T | anywhere | `zig build test` |
 | F8 | anywhere | stop the running command |
+| Alt+B | anywhere | build popup: the project's build steps and build arguments |
 | F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
 | Ctrl+S | anywhere | save (asks for a name if the file has none) |
 | Ctrl+Shift+S | anywhere | save as (needs a terminal that tells it from Ctrl+S) |
@@ -76,6 +77,9 @@ downloaded by `zig build`.
 | Ctrl+/ | editor | toggle comments on the selected lines |
 | Ctrl+E | editor | go to the matching bracket |
 | ↑ ↓ PgUp PgDn Home End | output | select a line |
+| ↑ ↓ PgUp PgDn Home End, Enter | build popup | choose a step, run it |
+| Tab / Shift+Tab | build popup | next / previous field (steps, build arguments, run arguments) |
+| Enter / Escape | build popup fields | keep the arguments / restore them and close |
 | Enter | output | open the selected error location, or send the input line |
 | typing, Ctrl+D | output | input for a running program; Ctrl+D closes its stdin |
 | Enter | find panel | find next (find field) / replace and select the next match (replace field) |
@@ -214,6 +218,15 @@ downloaded by `zig build`.
   opened from the output. A running program can read typed input. Stopping
   sends SIGINT, then SIGTERM after 200 ms, then SIGKILL after another 100 ms,
   to the whole process group so programs started by `zig build run` stop too.
+- **Build steps and arguments:** Alt+B lists the steps of the project's
+  build (`zig build -l`, with the build arguments) with their descriptions;
+  the default step, or the step run last, is selected. Enter runs the step
+  like the build keys do, except that it does not stop a running command.
+  Build arguments (such as `-Doptimize=ReleaseFast`) are added to every
+  `zig build`; run arguments are passed to the program after `--` when the
+  step is `run`, including Ctrl+R. Arguments are split at spaces, double
+  quotes group, and three double quotes in a row stand for one.
+- **Dialogs and message boxes** open in the middle of the screen.
 - **Syntax highlighting:** Zig, C and C++, with the categories and word lists
   of the Kate definitions (keywords, types, builtins, numbers, strings
   with escapes and format placeholders, comments with TODO/FIXME marks).
@@ -238,7 +251,12 @@ downloaded by `zig build`.
 - **Dialogs:** New File and Save As ask for a path in a popup. With no file
   open, New File starts in the tree's folder instead of the home folder.
   There are no file templates.
-- **Settings:** find and File Search options last for the session only.
+- **Settings:** find and File Search options and the build arguments last
+  for the session only.
+- **Building:** the build popup takes the place of the Build menu and the
+  Build Configuration dialog, and Alt+B opens it (neither has a default
+  key). Its steps come from the project's `build.zig` instead of a build
+  definition file; only the build and run arguments can be configured.
 - **Find and replace:** a regular expression's empty matches are skipped
   instead of keeping Find Next in place and making Replace All run forever.
 - **File Search:** the filter list starts with `*.zig;*.zon` instead of
@@ -265,7 +283,7 @@ downloaded by `zig build`.
 ## Roadmap
 
 - [x] `zig build` / `run` / `test` from the editor, with jump-to-error
-- [ ] Choosing other build steps (`zig build -l`) and build options
+- [x] Choosing other build steps (`zig build -l`) and build options
 - [x] Multiple open files (tabs)
 - [x] Undo / redo
 - [x] Selection, copy, cut, paste

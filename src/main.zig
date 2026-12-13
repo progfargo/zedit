@@ -57,11 +57,13 @@ pub fn main(init: std.process.Init) !void {
     app.file_search.waker = .{ .context = &loop, .wake = wakeLoop };
     app.quick_open.finder.waker = .{ .context = &loop, .wake = wakeLoop };
     app.watcher.waker = .{ .context = &loop, .wake = wakeLoop };
+    app.build_menu.lister.waker = .{ .context = &loop, .wake = wakeLoop };
     app.search_panel.setClipboard(&app.clipboard);
     app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
     app.find.setClipboard(&app.clipboard);
     app.quick_open.setClipboard(&app.clipboard);
     app.path_prompt.setClipboard(&app.clipboard);
+    app.build_menu.setClipboard(&app.clipboard);
     defer app.shutdown();
     app.afterEvent();
 
@@ -121,6 +123,7 @@ test {
     _ = @import("UndoStack.zig");
     _ = @import("Regex.zig");
     _ = @import("search.zig");
+    _ = @import("BuildMenu.zig");
     _ = @import("LineEdit.zig");
     _ = @import("FindPanel.zig");
     _ = @import("QuickOpen.zig");

@@ -72,19 +72,20 @@ pub fn handleKey(self: *PathPrompt, key: Key) !Action {
     return .none;
 }
 
-/// Draws the popup at the top of `area`, centered.
+/// Draws the popup in the middle of `area`.
 pub fn draw(self: *PathPrompt, area: vaxis.Window, theme: Theme) void {
     const width: u16 = @min(area.width, @max(@as(u16, 40), @min(area.width -| 4, 72)));
     if (width < 8 or area.height < 4) return;
+    const y: u16 = (area.height - 4) / 2;
     const box = area.child(.{
         .x_off = @intCast((area.width - width) / 2),
-        .y_off = 0,
+        .y_off = y,
         .width = width,
         .height = 4,
         .border = .{ .where = .all, .style = theme.border_focused },
     });
     box.clear();
-    const top = area.child(.{ .x_off = @intCast((area.width - width) / 2 + 2), .width = width -| 4, .height = 1 });
+    const top = area.child(.{ .x_off = @intCast((area.width - width) / 2 + 2), .y_off = y, .width = width -| 4, .height = 1 });
     _ = top.printSegment(.{ .text = self.title, .style = theme.border_focused }, .{ .wrap = .none });
     self.input.draw(box.child(.{ .height = 1 }), theme, true);
     const row = box.child(.{ .y_off = 1, .height = 1 });
