@@ -51,6 +51,12 @@ pub const Output = struct {
     auto_clear: bool = true,
 };
 
+/// The Gopls options page, for every language server.
+pub const LanguageServers = struct {
+    /// "Show diagnostics from gopls": off by default, as in LiteIDE.
+    show_diagnostics: bool = false,
+};
+
 pub const Find = struct {
     match_word: bool = true,
     match_case: bool = true,
@@ -79,6 +85,7 @@ pub const Stored = struct {
     editor: EditorOptions = .{},
     general: General = .{},
     output: Output = .{},
+    language_servers: LanguageServers = .{},
     find: Find = .{},
     file_search: FileSearch = .{},
     build: []const BuildArgs = &.{},

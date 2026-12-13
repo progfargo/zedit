@@ -131,10 +131,22 @@ lsp: LspDocument = .{},
 /// Highlighting from the language server, sorted by position; moved along
 /// with edits until the server sends new tokens.
 semantic_tokens: std.ArrayList(SemanticToken) = .empty,
+/// The language server's diagnostics, sorted by row; rows follow
+/// inserted and deleted lines until the server sends new ones.
+diagnostics: std.ArrayList(Diagnostic) = .empty,
 /// Scratch line for positions of recorded changes.
 change_line: std.ArrayList(u8) = .empty,
 /// Where the text area was drawn last, in screen cells, for popups.
 text_area: ?struct { x: i17, y: i17, width: u16, height: u16 } = null,
+
+/// A navigate mark of LiteIDE's: a line with an error or a warning.
+pub const Diagnostic = struct {
+    row: usize,
+    /// LiteIDE marks severity 1 as an error and the rest as warnings.
+    is_error: bool,
+    /// Owned.
+    message: []u8,
+};
 
 pub const SemanticToken = struct {
     row: usize,
@@ -208,6 +220,8 @@ pub fn deinit(self: *Editor) void {
     self.spans.deinit(self.allocator);
     self.lsp.deinit(self.allocator);
     self.semantic_tokens.deinit(self.allocator);
+    self.clearDiagnostics();
+    self.diagnostics.deinit(self.allocator);
     self.change_line.deinit(self.allocator);
     self.* = undefined;
 }
@@ -509,6 +523,7 @@ fn replayInsert(self: *Editor, offset: usize, text: []const u8) Allocator.Error!
     try self.rope.insert(offset, text);
     if (self.lsp.uri != null) self.lsp.changes.appendAssumeCapacity(.{ .start = position, .end = position, .text = owned });
     self.shiftTokensForInsert(position.line, position.byte, text);
+    self.shiftDiagnosticsForInsert(position.line, position.byte, text);
     self.version += 1;
     self.invalidateHighlight(row);
 }
@@ -521,6 +536,7 @@ fn replayRemove(self: *Editor, start: usize, end: usize) Allocator.Error!void {
     try self.rope.delete(start, end);
     if (self.lsp.uri != null) self.lsp.changes.appendAssumeCapacity(.{ .start = from, .end = to, .text = &.{} });
     self.shiftTokensForDelete(from.line, from.byte, to.line, to.byte);
+    self.shiftDiagnosticsForDelete(from.line, to.line);
     self.version += 1;
     self.invalidateHighlight(row);
 }
@@ -529,6 +545,7 @@ fn replayRemove(self: *Editor, start: usize, end: usize) Allocator.Error!void {
 fn textReplaced(self: *Editor) void {
     self.version += 1;
     self.semantic_tokens.clearRetainingCapacity();
+    self.clearDiagnostics();
     self.lsp.clearChanges(self.allocator);
     self.lsp.resync = true;
 }
@@ -582,6 +599,64 @@ pub fn byteOfUtf16(line: []const u8, units: usize) usize {
         i += 1;
     }
     return i;
+}
+
+pub fn clearDiagnostics(self: *Editor) void {
+    for (self.diagnostics.items) |diagnostic| self.allocator.free(diagnostic.message);
+    self.diagnostics.clearRetainingCapacity();
+}
+
+/// Takes the diagnostics, whose messages become the editor's; rows past
+/// the end go on the last line.
+pub fn setDiagnostics(self: *Editor, diagnostics: []Diagnostic) Allocator.Error!void {
+    self.clearDiagnostics();
+    try self.diagnostics.appendSlice(self.allocator, diagnostics);
+    const last = self.rope.lineCount() - 1;
+    for (self.diagnostics.items) |*diagnostic| diagnostic.row = @min(diagnostic.row, last);
+    std.mem.sort(Diagnostic, self.diagnostics.items, {}, struct {
+        fn lessThan(_: void, a: Diagnostic, b: Diagnostic) bool {
+            return a.row < b.row;
+        }
+    }.lessThan);
+}
+
+/// The mark of `row`: its first error, else its first warning.
+pub fn diagnosticAt(self: Editor, row: usize) ?Diagnostic {
+    var found: ?Diagnostic = null;
+    for (self.diagnostics.items) |diagnostic| {
+        if (diagnostic.row != row) continue;
+        if (diagnostic.is_error) return diagnostic;
+        if (found == null) found = diagnostic;
+    }
+    return found;
+}
+
+/// Lines inserted below a mark's line, or a line break typed at its
+/// start, move it down.
+fn shiftDiagnosticsForInsert(self: *Editor, row: usize, col: usize, text: []const u8) void {
+    const new_lines = std.mem.count(u8, text, "\n");
+    if (new_lines == 0) return;
+    for (self.diagnostics.items) |*diagnostic| {
+        if (diagnostic.row > row or (diagnostic.row == row and col == 0)) diagnostic.row += new_lines;
+    }
+}
+
+/// The marks of deleted lines go; the line joined to `start_row` keeps
+/// its marks there.
+fn shiftDiagnosticsForDelete(self: *Editor, start_row: usize, end_row: usize) void {
+    if (start_row == end_row) return;
+    var kept: usize = 0;
+    for (self.diagnostics.items) |diagnostic| {
+        var d = diagnostic;
+        if (d.row > start_row and d.row < end_row) {
+            self.allocator.free(d.message);
+            continue;
+        }
+        if (d.row >= end_row) d.row -= end_row - start_row;
+        self.diagnostics.items[kept] = d;
+        kept += 1;
+    }
+    self.diagnostics.shrinkRetainingCapacity(kept);
 }
 
 fn shiftTokensForInsert(self: *Editor, row: usize, col: usize, text: []const u8) void {
@@ -2600,7 +2675,11 @@ pub fn cursorColumn(self: *Editor) !usize {
 /// pointers to the text of each cell.
 pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, focused: bool) !void {
     const line_count = self.rope.lineCount();
-    const gutter_width: u16 = if (self.options.line_numbers) @intCast(countDigits(line_count) + 1) else 0;
+    // The mark column is the space after the numbers, or alone without
+    // them.
+    const gutter_width: u16 = if (self.options.line_numbers)
+        @intCast(countDigits(line_count) + 1)
+    else if (self.diagnostics.items.len > 0) 1 else 0;
     if (win.width <= gutter_width or win.height == 0) return;
     const text_width = win.width - gutter_width;
     self.view_height = win.height;
@@ -2618,12 +2697,18 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
         const row = self.scroll_row + screen_row;
         if (row >= line_count) break;
 
-        if (gutter_width > 0) {
+        if (self.options.line_numbers) {
             const number = try std.fmt.allocPrint(arena, "{d}", .{row + 1});
             _ = win.printSegment(.{ .text = number, .style = theme.line_number }, .{
                 .row_offset = screen_row,
                 .col_offset = gutter_width - 1 - @as(u16, @intCast(number.len)),
                 .wrap = .none,
+            });
+        }
+        if (self.diagnosticAt(row)) |diagnostic| {
+            win.writeCell(gutter_width - 1, screen_row, .{
+                .char = .{ .grapheme = "●", .width = 1 },
+                .style = if (diagnostic.is_error) theme.message_error else theme.message_warning,
             });
         }
 
@@ -3677,4 +3762,33 @@ test "utf16 helpers" {
     try testing.expectEqual(3, byteOfUtf16("aé😀", 2));
     try testing.expectEqual(7, byteOfUtf16("aé😀", 4));
     try testing.expectEqual(7, byteOfUtf16("aé😀", 9));
+}
+
+test "diagnostics follow inserted and deleted lines" {
+    var editor = try editorWithText("a\nb\nc\nd");
+    defer editor.deinit();
+    var marks = [_]Diagnostic{
+        .{ .row = 3, .is_error = false, .message = try testing.allocator.dupe(u8, "w") },
+        .{ .row = 1, .is_error = false, .message = try testing.allocator.dupe(u8, "w1") },
+        .{ .row = 1, .is_error = true, .message = try testing.allocator.dupe(u8, "e1") },
+        .{ .row = 9, .is_error = true, .message = try testing.allocator.dupe(u8, "past") },
+    };
+    try editor.setDiagnostics(&marks);
+    try testing.expectEqualStrings("e1", editor.diagnosticAt(1).?.message);
+    try testing.expectEqual(null, editor.diagnosticAt(0));
+    try testing.expectEqualStrings("past", editor.diagnosticAt(3).?.message);
+
+    // A line break at the start of line 1 moves its marks down.
+    try editor.goTo(1, 0);
+    try editor.insertText("\n");
+    try testing.expectEqual(null, editor.diagnosticAt(1));
+    try testing.expectEqualStrings("e1", editor.diagnosticAt(2).?.message);
+    try testing.expectEqualStrings("past", editor.diagnosticAt(4).?.message);
+
+    // Deleting lines 1 and 2 drops line 1's marks; line 2 joins line 0.
+    try editor.goTo(2, 0);
+    editor.anchor = .{ .row = 0, .col = 1 };
+    _ = try editor.deleteSelection();
+    try testing.expectEqualStrings("e1", editor.diagnosticAt(0).?.message);
+    try testing.expectEqualStrings("past", editor.diagnosticAt(2).?.message);
 }

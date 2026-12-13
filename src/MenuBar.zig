@@ -112,6 +112,8 @@ pub const menus = [_]Menu{
         act(.code_complete),
         sep,
         act(.toggle_comment),
+        sep,
+        act(.go_to_definition),
     } },
     .{ .title = "F&ind", .entries = &.{
         act(.find),
@@ -136,6 +138,7 @@ pub const menus = [_]Menu{
     } },
     .{ .title = "&Tools", .entries = &.{
         act(.quick_open_file),
+        act(.quick_open_symbol),
     } },
     .{ .title = "&Build", .entries = &.{
         act(.build_configuration),

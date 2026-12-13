@@ -8,10 +8,19 @@
 //!   nothing is added as a row.
 //! - Go to Line (QuickOpenLines, Ctrl+L, symbol ':'): one hint row; Enter
 //!   goes to the line if it is valid.
+//! - Quick Open Symbol (QuickOpenMimeType with GolangSymbol, Ctrl+Shift+O,
+//!   symbol '@'): the open file's outline as a tree, all expanded, from the
+//!   language server's document symbols. A row is shown if its name
+//!   contains the input, ignoring case, and its parent is shown. The first
+//!   top-level row whose name starts with the input is selected and the
+//!   editor goes there; else the first row is selected. Moving through the
+//!   rows takes the editor along; Enter on a row with children folds or
+//!   unfolds it, on another goes there and closes.
 //!
-//! As in QuickOpenManager::filterChanged, an input starting with ':' uses
-//! the line filter and any other input the file filter. Up and Down move
-//! through the rows, wrapping; Enter opens or goes; Escape closes.
+//! As in QuickOpenManager::filterChanged, an input starting with ':' or '@'
+//! uses the line or symbol filter and any other input the file filter. Up
+//! and Down move through the rows, wrapping; Enter opens or goes; Escape
+//! closes.
 //!
 //! Deviations: the filter applies as the input changes (LiteIDE waits
 //! 300 ms, and Enter can act on the previous filter meanwhile); a file row
@@ -25,6 +34,7 @@ const LineEdit = @import("LineEdit.zig");
 const Clipboard = @import("Clipboard.zig");
 const FileFinder = @import("FileFinder.zig");
 const search = @import("search.zig");
+const LspClient = @import("LspClient.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
 const Allocator = std.mem.Allocator;
@@ -33,6 +43,7 @@ const Key = vaxis.Key;
 const QuickOpen = @This();
 
 const line_symbol = ":";
+const symbol_symbol = "@";
 /// Rows of the list in the file filter; LiteIDE's popup is at least 300
 /// pixels high.
 const list_rows = 10;
@@ -65,9 +76,37 @@ rows: std.ArrayList(usize) = .empty,
 selected: ?usize = null,
 scroll: usize = 0,
 found: std.ArrayList([]u8) = .empty,
+/// The outline, depth first; owned.
+symbols: std.ArrayList(Symbol) = .empty,
+symbols_state: SymbolsState = .none,
+/// Indexes into `symbols` of the rows shown.
+symbol_rows: std.ArrayList(usize) = .empty,
+/// An index into `symbols`.
+selected_symbol: ?usize = null,
 width_method: text_layout.WidthMethod = .wcwidth,
 
-pub const Filter = enum { files, lines };
+pub const Filter = enum { files, lines, symbols };
+
+pub const SymbolsState = enum {
+    none,
+    /// The owner should ask the language server (`symbolsRequested`).
+    wanted,
+    loading,
+    ready,
+    /// The file has no language server.
+    unavailable,
+};
+
+pub const Symbol = struct {
+    name: []u8,
+    detail: []u8,
+    depth: usize,
+    /// Where the name is; the character in the server's encoding.
+    position: LspClient.Position,
+    /// The index past its last descendant.
+    end: usize,
+    expanded: bool = true,
+};
 
 pub const Item = struct {
     /// '*' for an open file, 'f' for a listed one.
@@ -87,6 +126,10 @@ pub const Action = union(enum) {
     go_to_line: usize,
     /// Owned by the popup.
     open_file: []const u8,
+    /// The editor goes to the symbol; the popup stays.
+    preview_symbol: LspClient.Position,
+    /// The editor goes to the symbol; the popup closes.
+    go_to_symbol: LspClient.Position,
 };
 
 /// What the popup needs to know about the editors when it opens.
@@ -112,6 +155,9 @@ pub fn deinit(self: *QuickOpen) void {
     self.clearItems();
     self.items.deinit(self.allocator);
     self.rows.deinit(self.allocator);
+    self.clearSymbols();
+    self.symbols.deinit(self.allocator);
+    self.symbol_rows.deinit(self.allocator);
     self.* = undefined;
 }
 
@@ -145,7 +191,8 @@ fn copyPaths(self: *QuickOpen, list: *std.ArrayList([]u8), paths: []const []cons
     }
 }
 
-/// QuickOpenManager::showBySymbol: Ctrl+P with "" (files), Ctrl+L with ":".
+/// QuickOpenManager::showBySymbol: Ctrl+P with "" (files), Ctrl+L with
+/// ":", Ctrl+Shift+O with "@".
 pub fn show(self: *QuickOpen, filter: Filter, context: Context) !void {
     self.hide();
     self.line_count = context.line_count;
@@ -153,8 +200,12 @@ pub fn show(self: *QuickOpen, filter: Filter, context: Context) !void {
     try self.copyPaths(&self.folders, context.folders);
     self.visible = true;
     self.filter = filter;
-    _ = try self.input.setText(if (filter == .lines) line_symbol else "");
-    try self.update();
+    _ = try self.input.setText(switch (filter) {
+        .files => "",
+        .lines => line_symbol,
+        .symbols => symbol_symbol,
+    });
+    _ = try self.update();
 }
 
 /// QuickOpenManager::hideWidget.
@@ -163,23 +214,63 @@ pub fn hide(self: *QuickOpen) void {
     self.finder.stop();
     self.files_ready = false;
     self.clearItems();
+    self.clearSymbols();
 }
 
-pub fn paste(self: *QuickOpen, text: []const u8) !void {
-    if (try self.input.insert(text) == .changed) try self.update();
+fn clearSymbols(self: *QuickOpen) void {
+    for (self.symbols.items) |symbol| {
+        self.allocator.free(symbol.name);
+        self.allocator.free(symbol.detail);
+    }
+    self.symbols.clearRetainingCapacity();
+    self.symbol_rows.clearRetainingCapacity();
+    self.selected_symbol = null;
+    self.symbols_state = .none;
+    self.scroll = 0;
+}
+
+/// True once if the owner should ask the language server for the outline;
+/// it answers with `setSymbols` or `symbolsUnavailable`.
+pub fn symbolsRequested(self: *QuickOpen) bool {
+    if (self.symbols_state != .wanted) return false;
+    self.symbols_state = .loading;
+    return true;
+}
+
+pub fn symbolsUnavailable(self: *QuickOpen) void {
+    if (self.symbols_state == .loading) self.symbols_state = .unavailable;
+}
+
+pub fn paste(self: *QuickOpen, text: []const u8) !Action {
+    if (try self.input.insert(text) == .changed) return self.update();
+    return .none;
 }
 
 /// QuickOpenManager::filterChanged.
-fn update(self: *QuickOpen) !void {
+fn update(self: *QuickOpen) !Action {
     const text = self.input.value();
-    self.filter = if (std.mem.startsWith(u8, text, line_symbol)) .lines else .files;
+    const previous = self.filter;
+    self.filter = if (std.mem.startsWith(u8, text, line_symbol))
+        .lines
+    else if (std.mem.startsWith(u8, text, symbol_symbol)) .symbols else .files;
     switch (self.filter) {
         .lines => try self.updateLines(text[line_symbol.len..]),
+        .symbols => {
+            // QuickOpenManager::setCurrentFilter and updateModel: the
+            // outline is read again each time the filter is chosen.
+            if (previous != .symbols or self.symbols_state == .none) {
+                self.clearSymbols();
+                self.symbols_state = .wanted;
+            }
+            return self.filterSymbols(text[symbol_symbol.len..]);
+        },
         .files => {
             if (!self.files_ready) try self.setUpFiles();
             try self.filterFiles(text);
         },
     }
+    if (previous == .symbols) self.clearSymbols();
+    return .none;
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +302,108 @@ fn updateLines(self: *QuickOpen, _: []const u8) !void {
     } else {
         try self.item.print(self.allocator, "Type a line number between 1 and {d} to navigate to", .{self.line_count});
     }
+}
+
+// ---------------------------------------------------------------------------
+// Quick Open Symbol
+// ---------------------------------------------------------------------------
+
+/// Reads a textDocument/documentSymbol answer: DocumentSymbol trees, or
+/// flat SymbolInformation. The rows are filtered by the input as it is.
+pub fn setSymbols(self: *QuickOpen, result: std.json.Value) !void {
+    if (self.filter != .symbols or self.symbols_state != .loading) return;
+    self.clearSymbols();
+    self.symbols_state = .ready;
+    if (result == .array) try self.appendSymbols(result.array.items, 0);
+    // GolangSymbol::finished fills the model and expands it; the filter
+    // and the selection are not run again.
+    try self.updateSymbolRows();
+}
+
+fn appendSymbols(self: *QuickOpen, values: []const std.json.Value, depth: usize) !void {
+    for (values) |value| {
+        if (value != .object) continue;
+        const object = value.object;
+        const name = object.get("name") orelse continue;
+        if (name != .string) continue;
+        const position = if (object.get("selectionRange")) |range|
+            LspClient.rangeStart(range)
+        else if (object.get("location")) |location|
+            (if (location == .object) LspClient.rangeStart(location.object.get("range")) else null)
+        else
+            null;
+        const at = position orelse continue;
+        const detail: []const u8 = if (object.get("detail")) |d| (if (d == .string) d.string else "") else "";
+        const index = self.symbols.items.len;
+        try self.symbols.ensureUnusedCapacity(self.allocator, 1);
+        const name_copy = try self.allocator.dupe(u8, name.string);
+        errdefer self.allocator.free(name_copy);
+        const detail_copy = try self.allocator.dupe(u8, detail);
+        self.symbols.appendAssumeCapacity(.{
+            .name = name_copy,
+            .detail = detail_copy,
+            .depth = depth,
+            .position = at,
+            .end = index + 1,
+        });
+        if (object.get("children")) |children| if (children == .array) {
+            try self.appendSymbols(children.array.items, depth + 1);
+        };
+        self.symbols.items[index].end = self.symbols.items.len;
+    }
+}
+
+/// QSortFilterProxyModel with a fixed string, ignoring case: a row is
+/// accepted if its name contains the input and its parent is accepted.
+fn symbolAccepted(self: QuickOpen, index: usize) bool {
+    const text = self.input.value();
+    const filter = if (std.mem.startsWith(u8, text, symbol_symbol)) text[symbol_symbol.len..] else text;
+    return search.containsFolded(self.symbols.items[index].name, filter);
+}
+
+/// Whether the tree view shows children under the row.
+fn hasShownChildren(self: QuickOpen, index: usize) bool {
+    const symbol = self.symbols.items[index];
+    var child = index + 1;
+    while (child < symbol.end) : (child = self.symbols.items[child].end) {
+        if (self.symbolAccepted(child)) return true;
+    }
+    return false;
+}
+
+/// The rows the tree view shows: accepted rows under expanded, accepted
+/// parents.
+fn updateSymbolRows(self: *QuickOpen) !void {
+    self.symbol_rows.clearRetainingCapacity();
+    var index: usize = 0;
+    while (index < self.symbols.items.len) {
+        const symbol = self.symbols.items[index];
+        if (!self.symbolAccepted(index)) {
+            index = symbol.end;
+            continue;
+        }
+        try self.symbol_rows.append(self.allocator, index);
+        index = if (symbol.expanded) index + 1 else symbol.end;
+    }
+    if (self.selected_symbol) |selected| {
+        if (std.mem.indexOfScalar(usize, self.symbol_rows.items, selected) == null) self.selected_symbol = null;
+    }
+}
+
+/// GolangSymbol::filterChanged.
+fn filterSymbols(self: *QuickOpen, text: []const u8) !Action {
+    try self.updateSymbolRows();
+    self.selected_symbol = null;
+    self.scroll = 0;
+    for (self.symbol_rows.items) |index| {
+        const symbol = self.symbols.items[index];
+        if (symbol.depth == 0 and search.startsWithFolded(symbol.name, text)) {
+            self.selected_symbol = index;
+            return .{ .preview_symbol = symbol.position };
+        }
+    }
+    if (self.symbol_rows.items.len > 0) self.selected_symbol = self.symbol_rows.items[0];
+    return .none;
 }
 
 // ---------------------------------------------------------------------------
@@ -335,6 +528,32 @@ pub fn handleKey(self: *QuickOpen, key: Key) !Action {
                 const row = self.selected orelse return .none;
                 return .{ .open_file = self.items.items[self.rows.items[row]].path };
             },
+            // QuickOpenManager::selected.
+            .symbols => {
+                const index = self.selected_symbol orelse return .none;
+                if (self.hasShownChildren(index)) {
+                    self.symbols.items[index].expanded = !self.symbols.items[index].expanded;
+                    try self.updateSymbolRows();
+                    return .none;
+                }
+                return .{ .go_to_symbol = self.symbols.items[index].position };
+            },
+        }
+    }
+    if (self.filter == .symbols and self.symbol_rows.items.len > 0) {
+        const rows = self.symbol_rows.items;
+        const current = if (self.selected_symbol) |index| std.mem.indexOfScalar(usize, rows, index) else null;
+        // QuickOpenWidget::eventFilter: indexAbove and indexBelow, else the
+        // last or first row; the editor follows (indexChanage).
+        if (key.matchesAny(&.{ Key.up, Key.kp_up }, .{})) {
+            const row = if (current) |row| (if (row == 0) rows.len - 1 else row - 1) else rows.len - 1;
+            self.selected_symbol = rows[row];
+            return .{ .preview_symbol = self.symbols.items[rows[row]].position };
+        }
+        if (key.matchesAny(&.{ Key.down, Key.kp_down }, .{})) {
+            const row = if (current) |row| (if (row + 1 == rows.len) 0 else row + 1) else 0;
+            self.selected_symbol = rows[row];
+            return .{ .preview_symbol = self.symbols.items[rows[row]].position };
         }
     }
     // QuickOpenWidget::eventFilter.
@@ -349,7 +568,7 @@ pub fn handleKey(self: *QuickOpen, key: Key) !Action {
             return .none;
         }
     }
-    if (try self.input.handleKey(key) == .changed) try self.update();
+    if (try self.input.handleKey(key) == .changed) return self.update();
     return .none;
 }
 
@@ -372,9 +591,9 @@ fn elideLeft(self: QuickOpen, arena: Allocator, text: []const u8, width: usize) 
 
 /// Draws the popup at the top of `area`, centered.
 pub fn draw(self: *QuickOpen, area: vaxis.Window, theme: Theme, arena: Allocator) !void {
-    const wanted: u16 = if (self.filter == .files) 100 else 72;
+    const wanted: u16 = if (self.filter == .lines) 72 else 100;
     const width: u16 = @min(area.width, @max(@as(u16, 40), @min(area.width -| 4, wanted)));
-    const inner_rows: u16 = if (self.filter == .files) 1 + list_rows else 2;
+    const inner_rows: u16 = if (self.filter == .lines) 2 else 1 + list_rows;
     const height: u16 = @min(area.height, inner_rows + 2);
     if (width < 8 or height < 4) return;
     const box = area.child(.{
@@ -394,6 +613,46 @@ pub fn draw(self: *QuickOpen, area: vaxis.Window, theme: Theme, arena: Allocator
             _ = row.printSegment(.{ .text = self.item.items, .style = theme.selected }, .{ .wrap = .none });
         },
         .files => try self.drawFiles(list, theme, arena),
+        .symbols => try self.drawSymbols(list, theme, arena),
+    }
+}
+
+fn drawSymbols(self: *QuickOpen, list: vaxis.Window, theme: Theme, arena: Allocator) !void {
+    const hint: ?[]const u8 = switch (self.symbols_state) {
+        .none, .wanted, .loading => "Reading the outline...",
+        // QuickOpenMimeType's message.
+        .unavailable => "not found symbol",
+        .ready => null,
+    };
+    if (hint) |text| {
+        _ = list.printSegment(.{ .text = text, .style = theme.line_number }, .{ .wrap = .none });
+        return;
+    }
+    const height: usize = list.height;
+    if (height == 0) return;
+    const rows = self.symbol_rows.items;
+    if (self.selected_symbol) |selected| if (std.mem.indexOfScalar(usize, rows, selected)) |row| {
+        if (row < self.scroll) self.scroll = row;
+        if (row >= self.scroll + height) self.scroll = row - height + 1;
+    };
+    self.scroll = @min(self.scroll, rows.len -| height);
+    const end = @min(rows.len, self.scroll + height);
+    for (rows[self.scroll..end], 0..) |index, y| {
+        const symbol = self.symbols.items[index];
+        const row = list.child(.{ .y_off = @intCast(y), .height = 1 });
+        const is_selected = self.selected_symbol == index;
+        const style = if (is_selected) theme.selected else vaxis.Style{};
+        if (is_selected) row.fill(.{ .style = style });
+        // QTreeView's branch arrows.
+        const branch: []const u8 = if (!self.hasShownChildren(index)) " " else if (symbol.expanded) "▾" else "▸";
+        const indent: u16 = @intCast(@min(symbol.depth * 2, row.width));
+        var column = row.printSegment(.{ .text = branch, .style = style }, .{ .col_offset = indent, .wrap = .none }).col;
+        const name = try text_layout.sanitize(arena, symbol.name);
+        column = row.printSegment(.{ .text = name, .style = style }, .{ .col_offset = column + 1, .wrap = .none }).col;
+        if (symbol.detail.len == 0 or column + 2 >= row.width) continue;
+        const detail = try text_layout.sanitize(arena, symbol.detail);
+        const detail_style = if (is_selected) style else theme.line_number;
+        _ = row.printSegment(.{ .text = detail, .style = detail_style }, .{ .col_offset = column + 2, .wrap = .none });
     }
 }
 
@@ -485,7 +744,13 @@ fn rowNames(q: *QuickOpen, out: *std.ArrayList(u8)) ![]const u8 {
 }
 
 test "go to file follows QuickOpenFiles" {
+    // The input is matched against whole paths, so the random folder name
+    // must not contain it.
     var tmp = testing.tmpDir(.{});
+    while (search.containsFolded(&tmp.sub_path, "ap")) {
+        tmp.cleanup();
+        tmp = testing.tmpDir(.{});
+    }
     defer tmp.cleanup();
     const io = testing.io;
     try tmp.dir.createDirPath(io, "src");
@@ -525,19 +790,81 @@ test "go to file follows QuickOpenFiles" {
     // "src" matches every path under src; none starts with it, so the
     // first row is selected.
     _ = try q.input.setText("src");
-    try q.update();
+    _ = try q.update();
     try testing.expectEqualStrings(">*main.zig fApp.zig fapp_test.zig ", try rowNames(&q, &out));
 
     // A path to an existing file that matches nothing is added.
     _ = try q.input.setText(notes);
-    try q.update();
+    _ = try q.update();
     try testing.expectEqualStrings(">fnotes.txt ", try rowNames(&q, &out));
 
     // ':' switches to the line filter and back.
     _ = try q.input.setText(":");
-    try q.update();
+    _ = try q.update();
     try testing.expectEqual(Filter.lines, q.filter);
     _ = try q.handleKey(.{ .codepoint = Key.backspace });
     try testing.expectEqual(Filter.files, q.filter);
     try testing.expectEqualStrings(">*main.zig ", try rowNames(&q, &out));
+}
+
+fn symbolNames(q: *QuickOpen, out: *std.ArrayList(u8)) ![]const u8 {
+    out.clearRetainingCapacity();
+    for (q.symbol_rows.items) |index| {
+        const symbol = q.symbols.items[index];
+        if (q.selected_symbol == index) try out.append(testing.allocator, '>');
+        for (0..symbol.depth) |_| try out.append(testing.allocator, '.');
+        try out.appendSlice(testing.allocator, symbol.name);
+        try out.append(testing.allocator, ' ');
+    }
+    return out.items;
+}
+
+test "quick open symbol follows GolangSymbol" {
+    var q: QuickOpen = .init(testing.allocator, testing.io);
+    defer q.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    try q.show(.symbols, .{ .line_count = 1, .open_paths = &.{}, .folders = &.{} });
+    try testing.expectEqualStrings("@", q.input.value());
+    try testing.expect(q.symbolsRequested());
+    try testing.expect(!q.symbolsRequested());
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\[{"name":"Point","kind":23,"range":{"start":{"line":0,"character":0},"end":{"line":3,"character":2}},
+        \\  "selectionRange":{"start":{"line":0,"character":6},"end":{"line":0,"character":11}},
+        \\  "children":[
+        \\    {"name":"x","kind":8,"selectionRange":{"start":{"line":1,"character":4},"end":{"line":1,"character":5}}},
+        \\    {"name":"init","detail":"fn () Point","kind":12,"selectionRange":{"start":{"line":2,"character":8},"end":{"line":2,"character":12}}}]},
+        \\ {"name":"main","kind":12,"selectionRange":{"start":{"line":5,"character":7},"end":{"line":5,"character":11}}},
+        \\ {"name":"pointless","kind":13,"location":{"uri":"file:///a.zig","range":{"start":{"line":7,"character":0},"end":{"line":7,"character":9}}}}]
+    , .{});
+    defer parsed.deinit();
+    try q.setSymbols(parsed.value);
+    // All expanded, nothing selected until the input changes.
+    try testing.expectEqualStrings("Point .x .init main pointless ", try symbolNames(&q, &out));
+    try testing.expectEqual(Action{ .preview_symbol = .{ .line = 0, .character = 6 } }, try q.handleKey(.{ .codepoint = Key.down }));
+
+    // A row needs its parent shown; the first top-level row starting with
+    // the input is selected and gone to.
+    try testing.expectEqual(Action{ .preview_symbol = .{ .line = 0, .character = 6 } }, try q.handleKey(.{ .codepoint = 'p', .text = "p" }));
+    try testing.expectEqualStrings(">Point pointless ", try symbolNames(&q, &out));
+    try testing.expectEqual(Action{ .preview_symbol = .{ .line = 0, .character = 6 } }, try q.handleKey(.{ .codepoint = Key.backspace }));
+    try testing.expectEqual(Action.none, try q.handleKey(.{ .codepoint = 'i', .text = "i" }));
+    try testing.expectEqual(Action.none, try q.handleKey(.{ .codepoint = 'n', .text = "n" }));
+    // No top-level row starts with "in": the first row is selected without
+    // going there.
+    try testing.expectEqualStrings(">Point .init main pointless ", try symbolNames(&q, &out));
+
+    // Enter folds a row with children shown; on a leaf it goes there.
+    try testing.expectEqual(Action.none, try q.handleKey(.{ .codepoint = Key.enter }));
+    try testing.expectEqualStrings(">Point main pointless ", try symbolNames(&q, &out));
+    try testing.expectEqual(Action{ .preview_symbol = .{ .line = 7, .character = 0 } }, try q.handleKey(.{ .codepoint = Key.up }));
+    try testing.expectEqual(Action{ .go_to_symbol = .{ .line = 7, .character = 0 } }, try q.handleKey(.{ .codepoint = Key.enter }));
+
+    // Without the '@' the file filter is back.
+    _ = try q.input.setText("x");
+    _ = try q.update();
+    try testing.expectEqual(Filter.files, q.filter);
+    try testing.expectEqual(0, q.symbols.items.len);
 }

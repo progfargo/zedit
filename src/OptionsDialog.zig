@@ -23,6 +23,7 @@ pub const Values = struct {
     editor: Settings.EditorOptions,
     general: Settings.General,
     output: Settings.Output,
+    language_servers: Settings.LanguageServers,
     keymap: Keymap,
 };
 
@@ -30,6 +31,7 @@ pub const Page = enum {
     general,
     editor,
     build,
+    language_servers,
     keyboard,
 
     fn title(page: Page) []const u8 {
@@ -37,6 +39,7 @@ pub const Page = enum {
             .general => "General",
             .editor => "Editor",
             .build => "Build",
+            .language_servers => "Language Servers",
             .keyboard => "Keyboard",
         };
     }
@@ -151,6 +154,10 @@ fn rows(self: *OptionsDialog, out: *std.ArrayList(Row)) !void {
         .build => try out.appendSlice(self.allocator, &.{
             .{ .header = "Build Output" },
             .{ .check = .{ .label = "Clear the output before each command", .value = &self.values.output.auto_clear } },
+        }),
+        .language_servers => try out.appendSlice(self.allocator, &.{
+            .{ .header = "Language Servers" },
+            .{ .check = .{ .label = "Show diagnostics from language servers", .value = &self.values.language_servers.show_diagnostics } },
         }),
         .keyboard => {},
     }
@@ -409,7 +416,7 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
     _ = top.printSegment(.{ .text = " Options ", .style = theme.border_focused }, .{ .wrap = .none });
 
     // Page list.
-    const list_width: u16 = 12;
+    const list_width: u16 = 18;
     for (std.enums.values(Page), 0..) |page, i| {
         const selected = page == self.page;
         var style: vaxis.Style = .{};
@@ -543,7 +550,7 @@ fn typeText(dialog: *OptionsDialog, text: []const u8) !void {
 test "check boxes toggle and OK applies the copy" {
     var dialog: OptionsDialog = .init(testing.allocator);
     defer dialog.deinit();
-    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .keymap = .default });
+    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .language_servers = .{}, .keymap = .default });
     _ = try press_key(&dialog, Key.down, .{}); // Editor
     _ = try press_key(&dialog, Key.tab, .{});
     try testing.expectEqual(1, dialog.row); // the first check box, after the header
@@ -570,7 +577,7 @@ test "check boxes toggle and OK applies the copy" {
 test "keys are edited, checked and reset" {
     var dialog: OptionsDialog = .init(testing.allocator);
     defer dialog.deinit();
-    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .keymap = .default });
+    dialog.show(.{ .editor = .{}, .general = .{}, .output = .{}, .language_servers = .{}, .keymap = .default });
     dialog.switchPage(.keyboard);
     dialog.region = .content;
     dialog.row = @backingInt(Keymap.Command.duplicate);

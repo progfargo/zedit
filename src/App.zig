@@ -30,6 +30,7 @@ const FileWatcher = @import("FileWatcher.zig");
 const BuildMenu = @import("BuildMenu.zig");
 const LspClient = @import("LspClient.zig");
 const Completion = @import("Completion.zig");
+const lsp_text = @import("lsp_text.zig");
 const MenuBar = @import("MenuBar.zig");
 const Keymap = @import("Keymap.zig");
 const Settings = @import("Settings.zig");
@@ -121,6 +122,7 @@ keymap: Keymap = .default,
 editor_options: Settings.EditorOptions = .{},
 general_options: Settings.General = .{},
 output_options: Settings.Output = .{},
+language_server_options: Settings.LanguageServers = .{},
 options_dialog: OptionsDialog,
 /// Where the settings are kept; null without a home folder. Owned.
 settings_path: ?[]u8 = null,
@@ -147,6 +149,15 @@ completion_anchor: ?CompletionAnchor = null,
 completion_items_anchor: ?CompletionAnchor = null,
 /// The cursor when the items were asked for, in the server's units.
 completion_request_character: usize = 0,
+/// Numbers the other language server requests; only the answer to the
+/// last one of each kind is used, and only in the editor it was asked in.
+lsp_generation: u64 = 0,
+definition_request: ?LspRequest = null,
+symbols_request: ?LspRequest = null,
+signature_request: ?LspRequest = null,
+/// The signature help tooltip; it goes with the next key, as a QToolTip
+/// does.
+signature_tip: ?SignatureTip = null,
 build_started: std.Io.Timestamp = undefined,
 /// Scratch buffer for output collected from the runner.
 build_output: std.ArrayList(u8) = .empty,
@@ -322,6 +333,7 @@ pub fn deinit(self: *App) void {
     if (self.init_path) |path| self.allocator.free(path);
     if (self.build_dir) |dir| self.allocator.free(dir);
     self.completion.deinit();
+    self.hideSignatureTip();
     self.options_dialog.deinit();
     if (self.settings_path) |path| self.allocator.free(path);
     for (self.project_args.items) |args| args.deinit(self.allocator);
@@ -356,6 +368,7 @@ pub fn configureEditors(self: *App, clipboard: *Clipboard, width_method: text_la
 
 /// Errors are reported in the output panel; the program keeps running.
 pub fn handleKey(self: *App, key: Key) void {
+    if (!isModifierKey(key)) self.hideSignatureTip();
     self.dispatchKey(key) catch |err| {
         self.output.print(.err, "Error: {s}", .{@errorName(err)});
     };
@@ -411,9 +424,14 @@ pub fn handlePaste(self: *App, text: []const u8) void {
         return;
     }
     if (self.quick_open.visible) {
-        self.quick_open.paste(text) catch |err| {
+        const action = self.quick_open.paste(text) catch |err| {
             self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+            return;
         };
+        self.quickOpenAction(action) catch |err| {
+            self.output.print(.err, "Error: {s}", .{@errorName(err)});
+        };
+        self.afterEvent();
         return;
     }
     if (self.focus == .find) {
@@ -429,8 +447,13 @@ pub fn handlePaste(self: *App, text: []const u8) void {
         return;
     }
     if (self.focus != .editor) return;
+    self.hideSignatureTip();
+    const version = self.editor.version;
     self.editor.paste(text) catch |err| {
         self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+    };
+    self.signatureAfterChange(version) catch |err| {
+        self.output.print(.err, "Language server: {s}", .{@errorName(err)});
     };
     self.trackNavigation();
     self.afterEvent();
@@ -471,28 +494,7 @@ fn dispatchKey(self: *App, key: Key) !void {
         return;
     }
     // The popup takes every key while it is open, as a Qt popup does.
-    if (self.quick_open.visible) {
-        switch (try self.quick_open.handleKey(key)) {
-            .none => {},
-            .close => self.quick_open.hide(),
-            // QuickOpenFiles::selected: the popup stays if the file cannot
-            // be opened.
-            .open_file => |path| {
-                const copy = try self.allocator.dupe(u8, path);
-                defer self.allocator.free(copy);
-                if (try self.openFile(copy)) self.quick_open.hide();
-            },
-            .go_to_line => |line| {
-                self.quick_open.hide();
-                // QuickOpenLines::selected
-                if (line - 1 != self.editor.row) self.addHistory(self.editor, null);
-                // LiteEditorWidgetBase::gotoLine(line - 1, 0, center).
-                try self.editor.goTo(line - 1, 0);
-                self.focus = .editor;
-            },
-        }
-        return;
-    }
+    if (self.quick_open.visible) return self.quickOpenAction(try self.quick_open.handleKey(key));
     if (self.menu_bar.active()) {
         self.updateMenuState();
         switch (self.menu_bar.handleKey(key)) {
@@ -538,8 +540,10 @@ fn dispatchKey(self: *App, key: Key) !void {
         },
         .editor => {
             if (self.keymap.lookup(key, .editor) == .code_complete) return self.completeAtCursor(true);
+            const version = self.editor.version;
             try self.editor.handleKey(key);
             try self.completeAfterKey(key);
+            try self.signatureAfterChange(version);
         },
         .find => switch (try self.find.handleKey(key)) {
             .none => {},
@@ -611,7 +615,9 @@ fn updateMenuState(self: *App) void {
 fn runCommand(self: *App, command: MenuBar.Command) !void {
     if (command.scope() == .editor and command != .code_complete) {
         self.focus = .editor;
-        return self.editor.runCommand(command);
+        const version = self.editor.version;
+        try self.editor.runCommand(command);
+        return self.signatureAfterChange(version);
     }
     switch (command) {
         .new_file => try self.showNewFile(),
@@ -656,12 +662,15 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
             .editor = self.editor_options,
             .general = self.general_options,
             .output = self.output_options,
+            .language_servers = self.language_server_options,
             .keymap = self.keymap,
         }),
         .next_error => try self.jumpToProblem(true),
         .previous_error => try self.jumpToProblem(false),
 
         .quick_open_file => try self.showQuickOpen(.files),
+        .quick_open_symbol => try self.showQuickOpen(.symbols),
+        .go_to_definition => try self.goToDefinition(),
 
         .build_configuration => try self.showBuildMenu(),
         .stop_action => try self.stopBuild(),
@@ -704,6 +713,11 @@ fn applyOptions(self: *App, values: OptionsDialog.Values) void {
     self.editor_options = values.editor;
     self.general_options = values.general;
     self.output_options = values.output;
+    self.language_server_options = values.language_servers;
+    // LiteIDE clears the marks when they are turned off.
+    if (!self.language_server_options.show_diagnostics) {
+        for (self.editors.items) |editor| editor.clearDiagnostics();
+    }
     self.keymap = values.keymap;
     self.saveSettings() catch |err| {
         self.output.print(.err, "Saving the settings to {s} failed: {s}", .{ self.settings_path orelse "", @errorName(err) });
@@ -728,6 +742,7 @@ pub fn loadSettings(self: *App, xdg_config_home: ?[]const u8, home: ?[]const u8)
     self.editor_options = stored.editor;
     self.general_options = stored.general;
     self.output_options = stored.output;
+    self.language_server_options = stored.language_servers;
     self.find.match_word = stored.find.match_word;
     self.find.match_case = stored.find.match_case;
     self.find.regex = stored.find.regex;
@@ -767,6 +782,7 @@ pub fn saveSettings(self: *App) !void {
         .editor = self.editor_options,
         .general = self.general_options,
         .output = self.output_options,
+        .language_servers = self.language_server_options,
         .find = .{
             .match_word = self.find.match_word,
             .match_case = self.find.match_case,
@@ -891,6 +907,57 @@ fn continueSaveAll(self: *App) !void {
     }
 }
 
+fn quickOpenAction(self: *App, action: QuickOpen.Action) !void {
+    switch (action) {
+        .none => {},
+        .close => self.quick_open.hide(),
+        // QuickOpenFiles::selected: the popup stays if the file cannot
+        // be opened.
+        .open_file => |path| {
+            const copy = try self.allocator.dupe(u8, path);
+            defer self.allocator.free(copy);
+            if (try self.openFile(copy)) self.quick_open.hide();
+        },
+        .go_to_line => |line| {
+            self.quick_open.hide();
+            // QuickOpenLines::selected
+            if (line - 1 != self.editor.row) self.addHistory(self.editor, null);
+            // LiteEditorWidgetBase::gotoLine(line - 1, 0, center).
+            try self.editor.goTo(line - 1, 0);
+            self.focus = .editor;
+        },
+        // GolangSymbol::gotoIndex: LiteApi::gotoLine without history.
+        .preview_symbol => |position| try self.goToServerPosition(position),
+        .go_to_symbol => |position| {
+            self.quick_open.hide();
+            try self.goToServerPosition(position);
+            self.focus = .editor;
+        },
+    }
+    if (self.quick_open.visible and self.quick_open.symbolsRequested()) try self.requestSymbols();
+}
+
+/// Puts the cursor of the current editor at a position the server gave,
+/// centered (gotoLine with forceCenter).
+fn goToServerPosition(self: *App, position: LspClient.Position) !void {
+    const utf16 = if (self.currentServer()) |client| client.encoding == .utf16 else true;
+    const row = @min(position.line, self.editor.lineCount() - 1);
+    const offset = try self.editor.offsetOfPosition(row, position.character, utf16);
+    const line_start = try self.editor.offsetOfPosition(row, 0, false);
+    try self.editor.goTo(row, offset - line_start);
+}
+
+/// GolangSymbol::updateModel: the outline of the current file.
+fn requestSymbols(self: *App) !void {
+    const client = self.currentServer() orelse return self.quick_open.symbolsUnavailable();
+    try self.syncDocument(self.editor);
+    self.lsp_generation += 1;
+    try client.request("textDocument/documentSymbol", .{
+        .textDocument = DocumentId{ .uri = self.editor.lsp.uri.? },
+    }, .{ .document_symbol = self.lsp_generation });
+    self.symbols_request = .{ .generation = self.lsp_generation, .editor = self.editor };
+}
+
 fn showQuickOpen(self: *App, filter: QuickOpen.Filter) !void {
     var open_paths: std.ArrayList([]const u8) = .empty;
     defer open_paths.deinit(self.allocator);
@@ -908,6 +975,7 @@ fn showQuickOpen(self: *App, filter: QuickOpen.Filter) !void {
         .open_paths = open_paths.items,
         .folders = folders.items,
     });
+    if (self.quick_open.symbolsRequested()) try self.requestSymbols();
 }
 
 fn showBottom(self: *App, bottom: Bottom) void {
@@ -1072,6 +1140,12 @@ fn newEditor(self: *App) !*Editor {
 }
 
 fn destroyEditor(self: *App, editor: *Editor) void {
+    inline for (.{ &self.definition_request, &self.symbols_request, &self.signature_request }) |request| {
+        if (request.*) |r| if (r.editor == editor) {
+            request.* = null;
+        };
+    }
+    if (self.signature_tip) |tip| if (tip.editor == editor) self.hideSignatureTip();
     self.closeDocument(editor);
     editor.deinit();
     self.allocator.destroy(editor);
@@ -1713,6 +1787,17 @@ fn continueQuit(self: *App) void {
 // ---------------------------------------------------------------------------
 
 const LspPosition = struct { line: usize, character: usize };
+
+const LspRequest = struct { generation: u64, editor: *Editor };
+
+const SignatureTip = struct {
+    editor: *Editor,
+    /// The cursor it was asked at; the tip shows below it.
+    row: usize,
+    col: usize,
+    /// Owned.
+    text: []u8,
+};
 const LspRange = struct { start: LspPosition, end: LspPosition };
 const RangeChange = struct { range: LspRange, text: []const u8 };
 const FullChange = struct { text: []const u8 };
@@ -1814,6 +1899,7 @@ fn closeDocument(self: *App, editor: *Editor) void {
     if (client.state == .ready) client.notify("textDocument/didClose", .{ .textDocument = DocumentId{ .uri = uri } }) catch {};
     editor.lsp.deinit(self.allocator);
     editor.semantic_tokens.clearRetainingCapacity();
+    editor.clearDiagnostics();
 }
 
 /// Starts a server for `file`: in the open folder that holds it, or else
@@ -1868,10 +1954,26 @@ fn pollLsp(self: *App) !void {
                     if (editor.lsp.uri != null and editor.lsp.server == index) {
                         editor.lsp.deinit(self.allocator);
                         editor.semantic_tokens.clearRetainingCapacity();
+                        editor.clearDiagnostics();
                     }
                 }
             },
             .completion => |completion| try self.completionAnswered(completion.generation, completion.result),
+            .definition => |answer| if (self.takeRequest(&self.definition_request, answer.generation)) |editor| {
+                try self.definitionAnswered(editor, answer.result);
+            },
+            .document_symbol => |answer| if (self.takeRequest(&self.symbols_request, answer.generation)) |editor| {
+                if (editor == self.editor and self.quick_open.visible) try self.quick_open.setSymbols(answer.result);
+            },
+            .signature_help => |answer| if (self.takeRequest(&self.signature_request, answer.generation)) |editor| {
+                try self.signatureAnswered(editor, answer.result);
+            },
+            .diagnostics => |diagnostics| for (self.editors.items) |editor| {
+                const uri = editor.lsp.uri orelse continue;
+                if (editor.lsp.server != index or !std.mem.eql(u8, uri, diagnostics.uri)) continue;
+                try self.setDiagnostics(editor, diagnostics.items);
+                break;
+            },
             .semantic_tokens => |tokens| for (self.editors.items) |editor| {
                 const uri = editor.lsp.uri orelse continue;
                 if (editor.lsp.server != index or !std.mem.eql(u8, uri, tokens.uri)) continue;
@@ -1887,6 +1989,190 @@ fn pollLsp(self: *App) !void {
         };
     }
     try self.syncLsp();
+}
+
+/// The editor a request was made in, if `generation` is the last request
+/// of its kind; the request is done.
+fn takeRequest(self: *App, request: *?LspRequest, generation: u64) ?*Editor {
+    _ = self;
+    const r = request.* orelse return null;
+    if (r.generation != generation) return null;
+    request.* = null;
+    return r.editor;
+}
+
+/// GoplsPlugin::clientNotification: the marks are replaced, and only set
+/// while diagnostics are shown.
+fn setDiagnostics(self: *App, editor: *Editor, items: []const LspClient.Diagnostic) !void {
+    editor.clearDiagnostics();
+    if (!self.language_server_options.show_diagnostics) return;
+    var marks: std.ArrayList(Editor.Diagnostic) = .empty;
+    defer {
+        for (marks.items) |mark| self.allocator.free(mark.message);
+        marks.deinit(self.allocator);
+    }
+    try marks.ensureTotalCapacity(self.allocator, items.len);
+    for (items) |item| {
+        marks.appendAssumeCapacity(.{
+            .row = item.line,
+            .is_error = item.severity == .err,
+            .message = try self.allocator.dupe(u8, item.message),
+        });
+    }
+    try editor.setDiagnostics(marks.items);
+    marks.clearRetainingCapacity();
+}
+
+// ---------------------------------------------------------------------------
+// Go to definition
+// ---------------------------------------------------------------------------
+
+/// GoplsPlugin::requestLocations("textDocument/definition").
+fn goToDefinition(self: *App) !void {
+    const client = self.currentServer() orelse return;
+    self.focus = .editor;
+    try self.syncDocument(self.editor);
+    self.lsp_generation += 1;
+    try client.request("textDocument/definition", .{
+        .textDocument = DocumentId{ .uri = self.editor.lsp.uri.? },
+        .position = try self.serverPosition(client),
+    }, .{ .definition = self.lsp_generation });
+    self.definition_request = .{ .generation = self.lsp_generation, .editor = self.editor };
+}
+
+/// GoplsPlugin::handleLocationResponse: the first location, a Location or
+/// a LocationLink's target, is opened with the jump in the navigation
+/// history (gotoLine with saveHistory).
+fn definitionAnswered(self: *App, editor: *Editor, result: std.json.Value) !void {
+    const first: std.json.Value = switch (result) {
+        .array => |array| if (array.items.len > 0) array.items[0] else return,
+        .object => result,
+        else => return,
+    };
+    if (first != .object) return;
+    var uri = first.object.get("uri");
+    var start = LspClient.rangeStart(first.object.get("range"));
+    if (uri == null) {
+        uri = first.object.get("targetUri");
+        start = LspClient.rangeStart(first.object.get("targetSelectionRange"));
+    }
+    const uri_value = uri orelse return;
+    if (uri_value != .string) return;
+    const position = start orelse return;
+    const path = try LspClient.uriToPath(self.allocator, uri_value.string) orelse return;
+    defer self.allocator.free(path);
+    const utf16 = self.lsp_clients.getPtr(@fromBackingInt(@intCast(editor.lsp.server))).encoding == .utf16;
+    // The location is in the server's units for the target file.
+    if (editor == self.editor) self.addHistory(self.editor, null);
+    if (!try self.openTab(path, true)) return;
+    const row = @min(position.line, self.editor.lineCount() - 1);
+    const offset = try self.editor.offsetOfPosition(row, position.character, utf16);
+    const line_start = try self.editor.offsetOfPosition(row, 0, false);
+    try self.editor.goTo(row, offset - line_start);
+    self.focus = .editor;
+}
+
+// ---------------------------------------------------------------------------
+// Signature help
+// ---------------------------------------------------------------------------
+
+/// GoplsPlugin::editorContentsChanged: after a change that leaves '(' or
+/// ',' before the cursor, the signature is asked for.
+fn signatureAfterChange(self: *App, version_before: i64) !void {
+    if (self.editor.version == version_before) return;
+    const client = self.currentServer() orelse return;
+    const before = try self.editor.textBeforeCursor();
+    if (before.len == 0) return;
+    const previous = before[before.len - 1];
+    if (previous != '(' and previous != ',') return;
+    try self.syncDocument(self.editor);
+    self.lsp_generation += 1;
+    try client.request("textDocument/signatureHelp", .{
+        .textDocument = DocumentId{ .uri = self.editor.lsp.uri.? },
+        .position = try self.serverPosition(client),
+        .context = .{ .triggerKind = 2, .triggerCharacter = before[before.len - 1 ..], .isRetrigger = false },
+    }, .{ .signature_help = self.lsp_generation });
+    self.signature_request = .{ .generation = self.lsp_generation, .editor = self.editor };
+}
+
+/// GoplsPlugin::handleHintResponse: the first signature's label and its
+/// documentation, cut to ten lines; nothing hides the tip.
+fn signatureAnswered(self: *App, editor: *Editor, result: std.json.Value) !void {
+    self.hideSignatureTip();
+    if (editor != self.editor or result != .object) return;
+    const signatures = result.object.get("signatures") orelse return;
+    if (signatures != .array or signatures.array.items.len == 0) return;
+    const signature = signatures.array.items[0];
+    if (signature != .object) return;
+    const label = signature.object.get("label") orelse return;
+    if (label != .string) return;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(self.allocator);
+    try text.appendSlice(self.allocator, label.string);
+    if (signature.object.get("documentation")) |documentation| {
+        const doc = try lsp_text.markupText(self.allocator, documentation);
+        defer self.allocator.free(doc);
+        if (doc.len > 0) {
+            try text.append(self.allocator, '\n');
+            try text.appendSlice(self.allocator, doc);
+        }
+    }
+    if (text.items.len == 0) return;
+    self.signature_tip = .{
+        .editor = editor,
+        .row = editor.row,
+        .col = editor.col,
+        .text = try text.toOwnedSlice(self.allocator),
+    };
+}
+
+fn hideSignatureTip(self: *App) void {
+    const tip = self.signature_tip orelse return;
+    self.allocator.free(tip.text);
+    self.signature_tip = null;
+}
+
+/// Keys that only change the modifiers, which leave a QToolTip open.
+fn isModifierKey(key: Key) bool {
+    return switch (key.codepoint) {
+        Key.left_shift, Key.right_shift, Key.left_control, Key.right_control, Key.left_alt, Key.right_alt, Key.left_super, Key.right_super, Key.left_hyper, Key.right_hyper, Key.left_meta, Key.right_meta, Key.caps_lock, Key.num_lock => true,
+        else => false,
+    };
+}
+
+/// The tip under the cursor it was asked at, or above it without room.
+fn drawSignatureTip(self: *App, area: vaxis.Window, arena: Allocator) !void {
+    const tip = self.signature_tip orelse return;
+    if (tip.editor != self.editor or self.focus != .editor) return;
+    const cell = try self.editor.screenCell(tip.row, tip.col) orelse return;
+    const text = try lsp_text.simpleInfo(arena, tip.text, 10);
+    var lines: std.ArrayList([]const u8) = .empty;
+    var widest: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        const clean = try text_layout.sanitize(arena, line);
+        try lines.append(arena, clean);
+        widest = @max(widest, text_layout.columnOf(clean, clean.len, self.editor_width_method));
+    }
+    const width: u16 = @intCast(@min(widest + 2, area.width));
+    const height: u16 = @intCast(@min(lines.items.len + 2, area.height));
+    if (width < 3 or height < 3) return;
+    const x: i17 = cell.x - area.x_off;
+    const below: i17 = cell.y + 1 - area.y_off;
+    const y: i17 = if (below + height <= area.height) below else @max(0, cell.y - area.y_off - height);
+    const left: u16 = @intCast(std.math.clamp(x, 0, area.width - width));
+    const box = area.child(.{
+        .x_off = left,
+        .y_off = @intCast(std.math.clamp(y, 0, area.height - height)),
+        .width = width,
+        .height = height,
+        .border = .{ .where = .all, .style = self.theme.border },
+    });
+    box.fill(.{ .style = self.theme.menu });
+    for (lines.items, 0..) |line, i| {
+        if (i >= box.height) break;
+        _ = box.printSegment(.{ .text = line, .style = self.theme.menu }, .{ .row_offset = @intCast(i), .wrap = .none });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2302,6 +2588,7 @@ fn drawBody(self: *App, win: vaxis.Window, arena: Allocator) !void {
             }
         }
     }
+    if (!self.quick_open.visible and !self.completion.visible) try self.drawSignatureTip(win.child(.{ .height = content_height }), arena);
     // Dialogs and message boxes are centered on the screen.
     const screen = win.child(.{ .height = content_height });
     if (self.build_menu.visible) try self.build_menu.draw(screen, self.theme, arena);
@@ -2430,6 +2717,17 @@ fn drawStatusBar(self: *App, win: vaxis.Window, arena: Allocator) !void {
         if (self.editor.overwrite) "  [Over]" else "",
     });
     _ = win.printSegment(.{ .text = left, .style = self.theme.status_bar }, .{ .wrap = .none });
+
+    // The mark's message on the cursor line, which LiteIDE shows as the
+    // mark's tooltip; it takes the place of the hints.
+    if (self.editor.diagnosticAt(self.editor.row)) |diagnostic| {
+        const first_line = std.mem.sliceTo(diagnostic.message, '\n');
+        const message = try text_layout.sanitize(arena, first_line);
+        var style = if (diagnostic.is_error) self.theme.message_error else self.theme.message_warning;
+        style.bg = self.theme.status_bar.bg;
+        _ = win.printSegment(.{ .text = message, .style = style }, .{ .col_offset = @intCast(@min(left.len + 2, win.width)), .wrap = .none });
+        return;
+    }
 
     // The longest hint list that fits, with the keys bound now.
     const Hint = struct { command: Keymap.Command, text: []const u8 };

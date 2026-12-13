@@ -24,14 +24,15 @@ downloaded by `zig build`.
 
 ### Language servers
 
-Highlighting comes from language servers, looked up on `PATH`:
+Highlighting, code completion, diagnostics, go to definition, the symbol
+list and signature help come from language servers, looked up on `PATH`:
 
 - [ZLS](https://github.com/zigtools/zls) (`zls`) for Zig; its version must
   match Zig's (ZLS 0.17 for Zig 0.17).
 - [clangd](https://clangd.llvm.org) (`clangd`) for C and C++.
 
 Install the ones for the languages you work in; without its server, a
-language is shown without colors.
+language is shown without colors and these features.
 
 ## Keys
 
@@ -67,6 +68,8 @@ Keyboard.
 | Ctrl+Tab, Alt+. / Ctrl+Shift+Tab, Alt+, | anywhere | next / previous tab (Ctrl+Tab needs a terminal that can send it) |
 | Ctrl+P | anywhere | go to file (Quick Open; ↑ ↓ choose, Enter opens, Escape closes) |
 | Ctrl+L | anywhere | go to line (Quick Open with `:`; Enter goes, Escape closes) |
+| Ctrl+Shift+O | anywhere | go to a symbol of the file (Quick Open with `@`; ↑ ↓ choose and go, Enter goes or folds, Escape closes) |
+| F2, Ctrl+Shift+J | anywhere | go to the definition of the name under the cursor (Alt+← comes back) |
 | Ctrl+F | anywhere | open the find panel with the selection or the word under the cursor |
 | Ctrl+H | anywhere | open the find panel in replace mode (needs a terminal that tells Ctrl+H from Backspace) |
 | F3, Ctrl+G / Shift+F3, Ctrl+Shift+G | anywhere | find next / previous |
@@ -261,6 +264,31 @@ Keyboard.
   starts with the input is selected, else the first row; ↑ and ↓ wrap. A
   path to an existing file that matches nothing becomes a row. Typing `:`
   first switches to go to line, and removing it switches back.
+- **Quick Open Symbol:** Ctrl+Shift+O (Tools > Quick Open Symbol) opens
+  Quick Open with `@`, listing the open file's symbols from the language
+  server as a tree, unfolded. A row is shown if its name contains the
+  input, ignoring case, and its parent row is shown. As the input changes,
+  the first top-level row whose name starts with it is selected and the
+  editor goes there; otherwise the first row is selected and the cursor
+  stays. ↑ and ↓ wrap and take the editor along. Enter on a row with
+  visible children folds or unfolds it, on any other row goes there and
+  closes; Escape closes and leaves the cursor where it is. Without a
+  language server the list says "not found symbol".
+- **Go to definition:** F2 or Ctrl+Shift+J (Edit > Go to Definition) asks
+  the language server where the name under the cursor is defined and opens
+  the first place it gives, centered; the jump is added to the navigation
+  history, so Alt+← comes back.
+- **Signature help:** when an edit leaves `(` or `,` before the cursor, the
+  language server is asked for the signature; the first signature and its
+  documentation (up to ten lines) show under the cursor until the next key.
+- **Diagnostics:** off by default; View > Options > Language Servers >
+  "Show diagnostics from language servers" turns them on. Each line the
+  server reports gets a `●` next to its number, colored as an error or a
+  warning (an error wins on a line with both), and with the cursor on that
+  line its message shows in the status bar. The marks move with inserted
+  and deleted lines until the server sends new ones; turning the option
+  off removes them. ZLS reports syntax errors; clangd reports errors and
+  warnings as the compiler would.
 - **Open File:** a popup asks for the path, starting where the last opened
   file was, or else as Open Folder does.
 - **New File and Save As:** a popup asks for the path. New File starts in the
@@ -332,7 +360,8 @@ Keyboard.
   instead of below.
 - **Menus:** there are no Recent and Debug menus, and no items for windows,
   projects, printing, folding, case conversion, tab conversion, the Edit >
-  Settings submenu or Quick Open's other modes. Close Folder is in the File menu
+  Settings submenu, Quick Open's other modes, references, rename,
+  formatting or imports. Close Folder is in the File menu
   instead of the folder view's context menu. A letter selects items by
   their first letter instead of an underlined one.
 - **Folders:** zedit starts empty instead of restoring the last session's
@@ -362,7 +391,8 @@ Keyboard.
   file filter also lists `.zig` and `.zon` files and leaves out database
   files; folders reached again through links are not listed twice; a row
   added for an existing path is selected. The `~`, `>` and `?` filters are
-  not there.
+  not there. The symbol filter's list comes from the language server's
+  document symbols, for any language with a server, instead of Go's AST.
 - **Navigation history:** code folding state is not kept (zedit has no
   folding).
 - **Brackets and quotes:** the closing character a pair inserted is stepped
@@ -371,6 +401,13 @@ Keyboard.
   character). Zig files get the same rules as C and C++.
 - **Overwrite mode:** each key typed in overwrite mode is one undo step
   instead of two (the removed character and the typed one).
+- **Language server features:** F2 and Ctrl+Shift+J go to the language
+  server's definition (they are Go's Jump to Declaration keys; the gopls
+  item has no keys). Diagnostic marks are drawn next to the line numbers
+  and their message in the status bar, instead of a navigation strip
+  beside the scroll bar with tooltips. The signature tip stays until the
+  next key, without a time limit, and is shown only in the editor that
+  asked for it. There is no hover information.
 - **Code completion:** items come from the language server instead of the
   word and API lists; whether a function takes parameters comes from the
   server's item.
@@ -390,7 +427,7 @@ Keyboard.
 - [x] Search in files
 - [x] Highlighting from language servers (ZLS, clangd)
 - [x] Code completion from language servers
-- [ ] Language servers: diagnostics, go to definition, outline
+- [x] Language servers: diagnostics, go to definition, symbols, signature help
 - [x] Refresh the folder view; detect files changed on disk
 - [x] Save As / new file
 - [x] Menu bar; opening several folders

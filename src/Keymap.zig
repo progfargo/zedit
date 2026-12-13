@@ -43,6 +43,7 @@ pub const Command = enum {
     go_to_matching_brace,
     code_complete,
     toggle_comment,
+    go_to_definition,
 
     find,
     find_next,
@@ -61,6 +62,7 @@ pub const Command = enum {
     options,
 
     quick_open_file,
+    quick_open_symbol,
 
     build_configuration,
     stop_action,
@@ -137,6 +139,7 @@ pub const Command = enum {
             .go_to_matching_brace => "Go to Matching Brace",
             .code_complete => "Code Complete",
             .toggle_comment => "Toggle Comment",
+            .go_to_definition => "Go to Definition",
             .find => "Find",
             .find_next => "Find Next",
             .find_previous => "Find Previous",
@@ -152,6 +155,7 @@ pub const Command = enum {
             .next_panel => "Next Panel",
             .options => "Options...",
             .quick_open_file => "Quick Open File",
+            .quick_open_symbol => "Quick Open Symbol",
             .build_configuration => "Build Configuration...",
             .stop_action => "Stop Action",
             .clear_output => "Clear Output",
@@ -194,6 +198,8 @@ pub const Command = enum {
             .go_to_matching_brace => "Ctrl+E",
             .code_complete => "Ctrl+Space",
             .toggle_comment => "Ctrl+/",
+            // GolangEdit's Jump to Declaration.
+            .go_to_definition => "Ctrl+Shift+J; F2",
             .find => "Ctrl+F",
             .find_next => "F3; Ctrl+G",
             .find_previous => "Shift+F3; Ctrl+Shift+G",
@@ -208,6 +214,7 @@ pub const Command = enum {
             .previous_tab => "Ctrl+Shift+Tab; Alt+,",
             .next_panel => "F6",
             .quick_open_file => "Ctrl+P",
+            .quick_open_symbol => "Ctrl+Shift+O",
             .stop_action => "F8",
             .build => "Ctrl+B; F7",
             .build_and_run => "Ctrl+R; Ctrl+F7",

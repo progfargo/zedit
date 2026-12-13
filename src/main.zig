@@ -146,6 +146,7 @@ test {
     _ = @import("UndoStack.zig");
     _ = @import("Regex.zig");
     _ = @import("search.zig");
+    _ = @import("lsp_text.zig");
     _ = @import("BuildMenu.zig");
     _ = @import("LspClient.zig");
     _ = @import("Completion.zig");

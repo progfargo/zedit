@@ -86,6 +86,10 @@ pub const Pending = union(enum) {
     semantic_tokens: struct { uri: []u8, version: i64 },
     /// Completion asked for at the owner's `generation`.
     completion: u64,
+    /// The requests below are numbered by the owner as completion is.
+    definition: u64,
+    document_symbol: u64,
+    signature_help: u64,
     /// Anything whose answer is not used.
     ignored,
 };
@@ -98,19 +102,43 @@ pub const Event = union(enum) {
     failed,
     /// Owned by the event; free with `deinit`.
     semantic_tokens: struct { uri: []u8, version: i64, data: []u32 },
-    /// The answer to a completion request; `result` belongs to `parsed`.
-    completion: struct { generation: u64, parsed: json.Parsed(json.Value), result: json.Value },
+    completion: Answer,
+    definition: Answer,
+    document_symbol: Answer,
+    signature_help: Answer,
+    /// textDocument/publishDiagnostics; owned by the event.
+    diagnostics: struct { uri: []u8, items: []Diagnostic },
 
     pub fn deinit(event: Event, allocator: Allocator) void {
         switch (event) {
             .ready, .failed => {},
-            .completion => |completion| completion.parsed.deinit(),
+            .completion, .definition, .document_symbol, .signature_help => |answer| answer.parsed.deinit(),
             .semantic_tokens => |tokens| {
                 allocator.free(tokens.uri);
                 allocator.free(tokens.data);
             },
+            .diagnostics => |diagnostics| {
+                for (diagnostics.items) |item| allocator.free(item.message);
+                allocator.free(diagnostics.items);
+                allocator.free(diagnostics.uri);
+            },
         }
     }
+};
+
+/// The result of a request; `result` belongs to `parsed`.
+pub const Answer = struct { generation: u64, parsed: json.Parsed(json.Value), result: json.Value };
+
+pub const Severity = enum(u8) { err = 1, warning = 2, information = 3, hint = 4 };
+
+pub const Diagnostic = struct {
+    /// Where the range starts: 0-based line, character in the server's
+    /// encoding.
+    line: usize,
+    character: usize,
+    severity: Severity,
+    /// Owned.
+    message: []u8,
 };
 
 pub fn init(allocator: Allocator, io: std.Io, command: []const u8) LspClient {
@@ -190,6 +218,17 @@ pub fn start(self: *LspClient, root: []const u8) !void {
             .offsetEncoding = &[_][]const u8{ "utf-8", "utf-16" },
             .textDocument = .{
                 .synchronization = .{ .didSave = true, .dynamicRegistration = false },
+                .publishDiagnostics = .{ .relatedInformation = false },
+                .definition = .{ .dynamicRegistration = false, .linkSupport = true },
+                .documentSymbol = .{ .dynamicRegistration = false, .hierarchicalDocumentSymbolSupport = true },
+                .signatureHelp = .{
+                    .dynamicRegistration = false,
+                    .signatureInformation = .{
+                        .documentationFormat = &[_][]const u8{ "plaintext", "markdown" },
+                        .parameterInformation = .{ .labelOffsetSupport = true },
+                    },
+                    .contextSupport = true,
+                },
                 .completion = .{
                     .dynamicRegistration = false,
                     .completionItem = .{ .snippetSupport = true },
@@ -456,6 +495,9 @@ fn handleMessage(self: *LspClient, body: []const u8, events: *std.ArrayList(Even
         const method = method_value.string;
         // A request from the server needs an answer.
         if (id) |request_id| return self.answerServerRequest(request_id, method, message.get("params"));
+        if (std.mem.eql(u8, method, "textDocument/publishDiagnostics")) {
+            if (message.get("params")) |params| try self.readDiagnostics(params, events);
+        }
         return;
     }
     const request_id = id orelse return;
@@ -490,13 +532,76 @@ fn handleMessage(self: *LspClient, body: []const u8, events: *std.ArrayList(Even
             errdefer self.allocator.free(uri);
             try events.append(self.allocator, .{ .semantic_tokens = .{ .uri = uri, .version = tokens.version, .data = data } });
         },
-        .completion => |generation| {
+        inline .completion, .definition, .document_symbol, .signature_help => |generation, tag| {
             if (message.get("error") != null) return;
-            try events.append(self.allocator, .{ .completion = .{ .generation = generation, .parsed = parsed, .result = result } });
+            try events.append(self.allocator, @unionInit(Event, @tagName(tag), .{ .generation = generation, .parsed = parsed, .result = result }));
             keep = true;
         },
         .shutdown, .ignored => {},
     }
+}
+
+fn readDiagnostics(self: *LspClient, params: json.Value, events: *std.ArrayList(Event)) !void {
+    if (params != .object) return;
+    const uri_value = params.object.get("uri") orelse return;
+    const list = params.object.get("diagnostics") orelse return;
+    if (uri_value != .string or list != .array) return;
+    // In zedit's spelling, so it compares equal to the document's.
+    const path = try uriToPath(self.allocator, uri_value.string) orelse return;
+    defer self.allocator.free(path);
+    const uri = try pathToUri(self.allocator, path);
+    errdefer self.allocator.free(uri);
+
+    var items: std.ArrayList(Diagnostic) = .empty;
+    errdefer {
+        for (items.items) |item| self.allocator.free(item.message);
+        items.deinit(self.allocator);
+    }
+    for (list.array.items) |value| {
+        if (value != .object) continue;
+        const from = rangeStart(value.object.get("range")) orelse continue;
+        const message = value.object.get("message") orelse continue;
+        if (message != .string) continue;
+        // A missing severity is up to the client; LiteIDE takes a warning.
+        var severity: Severity = .warning;
+        if (value.object.get("severity")) |number| if (number == .integer and number.integer >= 1 and number.integer <= 4) {
+            severity = @fromBackingInt(@intCast(number.integer));
+        };
+        try items.ensureUnusedCapacity(self.allocator, 1);
+        items.appendAssumeCapacity(.{
+            .line = from.line,
+            .character = from.character,
+            .severity = severity,
+            .message = try self.allocator.dupe(u8, message.string),
+        });
+    }
+    const owned = try items.toOwnedSlice(self.allocator);
+    events.append(self.allocator, .{ .diagnostics = .{ .uri = uri, .items = owned } }) catch |err| {
+        for (owned) |item| self.allocator.free(item.message);
+        self.allocator.free(owned);
+        return err;
+    };
+}
+
+pub const Position = struct { line: usize, character: usize };
+
+/// The start of an LSP range.
+pub fn rangeStart(range: ?json.Value) ?Position {
+    const value = range orelse return null;
+    if (value != .object) return null;
+    return position(value.object.get("start"));
+}
+
+pub fn position(value: ?json.Value) ?Position {
+    const object = value orelse return null;
+    if (object != .object) return null;
+    const line = object.object.get("line") orelse return null;
+    const character = object.object.get("character") orelse return null;
+    if (line != .integer or character != .integer) return null;
+    return .{
+        .line = std.math.cast(usize, line.integer) orelse return null,
+        .character = std.math.cast(usize, character.integer) orelse return null,
+    };
 }
 
 fn readCapabilities(self: *LspClient, result: json.ObjectMap) !void {
@@ -596,6 +701,30 @@ pub fn pathToUri(allocator: Allocator, path: []const u8) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// The path of a `file://` URI, percent-decoded; null for another scheme.
+pub fn uriToPath(allocator: Allocator, uri: []const u8) !?[]u8 {
+    const prefix = "file://";
+    if (uri.len < prefix.len or !std.ascii.eqlIgnoreCase(uri[0..prefix.len], prefix)) return null;
+    var rest = uri[prefix.len..];
+    // An authority ("file://localhost/x") is not a path.
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
+    rest = rest[slash..];
+    if (builtin.os.tag == .windows and rest.len >= 3 and rest[2] == ':') rest = rest[1..];
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < rest.len) : (i += 1) {
+        var c = rest[i];
+        if (c == '%' and i + 2 < rest.len and std.ascii.isHex(rest[i + 1]) and std.ascii.isHex(rest[i + 2])) {
+            c = std.fmt.parseInt(u8, rest[i + 1 .. i + 3], 16) catch unreachable;
+            i += 2;
+        }
+        if (builtin.os.tag == .windows and c == '/') c = '\\';
+        try out.append(allocator, c);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -615,6 +744,17 @@ test "takeMessage splits framed messages" {
     defer testing.allocator.free(second);
     try testing.expectEqualStrings("[1,2,3]", second);
     try testing.expectEqual(0, buffer.items.len);
+}
+
+test "uriToPath decodes" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const path = (try uriToPath(testing.allocator, "file:///home/a%20b/%c3%A7.zig")).?;
+    defer testing.allocator.free(path);
+    try testing.expectEqualStrings("/home/a b/ç.zig", path);
+    try testing.expectEqual(null, try uriToPath(testing.allocator, "untitled:1"));
+    const odd = (try uriToPath(testing.allocator, "file:///x%2")).?;
+    defer testing.allocator.free(odd);
+    try testing.expectEqualStrings("/x%2", odd);
 }
 
 test "pathToUri percent-encodes" {
