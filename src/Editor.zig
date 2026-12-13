@@ -12,6 +12,7 @@ const file_save = @import("file_save.zig");
 const Theme = @import("theme.zig").Theme;
 const syntax = @import("syntax.zig");
 const Clipboard = @import("Clipboard.zig");
+const UndoStack = @import("UndoStack.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -51,7 +52,9 @@ pub const Indent = enum {
 allocator: Allocator,
 rope: Rope,
 path: ?[]u8 = null,
+/// Whether the text differs from the saved file; follows `undo`.
 modified: bool = false,
+undo: UndoStack,
 
 /// Used for lines inserted by the editor; detected from the file on open.
 line_ending: LineEnding = .lf,
@@ -92,11 +95,13 @@ pub fn init(allocator: Allocator) Allocator.Error!Editor {
     return .{
         .allocator = allocator,
         .rope = try Rope.init(allocator),
+        .undo = .init(allocator),
     };
 }
 
 pub fn deinit(self: *Editor) void {
     self.rope.deinit();
+    self.undo.deinit();
     if (self.path) |path| self.allocator.free(path);
     self.line_buffer.deinit(self.allocator);
     self.line_states.deinit(self.allocator);
@@ -123,6 +128,7 @@ pub fn open(self: *Editor, io: std.Io, path: []const u8) !void {
     if (self.path) |old_path| self.allocator.free(old_path);
     self.path = new_path;
     self.modified = false;
+    self.undo.clear();
     self.line_ending = detectLineEnding(self.rope);
     self.indent = detectIndent(self.rope, path);
     self.language = syntax.languageForPath(path);
@@ -138,6 +144,7 @@ pub fn open(self: *Editor, io: std.Io, path: []const u8) !void {
 pub fn save(self: *Editor, io: std.Io) !void {
     const path = self.path orelse return error.NoFileName;
     try file_save.save(io, self.allocator, path, self.rope);
+    self.undo.markSaved();
     self.modified = false;
 }
 
@@ -181,8 +188,61 @@ fn detectIndent(rope: Rope, path: []const u8) Indent {
 
 /// Keys and their behavior follow LiteIDE's LiteEditorWidgetBase
 /// (keyPressEvent), the line actions it registers in liteeditor.cpp, and the
-/// QPlainTextEdit defaults it inherits.
+/// QPlainTextEdit defaults it inherits. Each key is one undo step (see
+/// UndoStack for how plain typing merges).
 pub fn handleKey(self: *Editor, key: Key) !void {
+    if (key.matches('z', .{ .ctrl = true })) return self.undoRedo(.undo);
+    if (key.matches('y', .{ .ctrl = true }) or key.matches('z', .{ .ctrl = true, .shift = true })) return self.undoRedo(.redo);
+
+    self.beginAction();
+    self.dispatchKey(key) catch |err| {
+        self.endAction() catch {};
+        return err;
+    };
+    try self.endAction();
+}
+
+fn beginAction(self: *Editor) void {
+    self.undo.begin(.cursor_block, self.cursorOffset());
+}
+
+fn endAction(self: *Editor) !void {
+    self.undo.end() catch |err| {
+        // The change is applied but could not be recorded; the history no
+        // longer matches the text.
+        self.undo.clear();
+        self.undo.saved_state = null;
+        self.modified = true;
+        return err;
+    };
+    self.modified = self.undo.isModified();
+}
+
+fn undoRedo(self: *Editor, which: enum { undo, redo }) !void {
+    const target: UndoStack.Target(*Editor) = .{ .context = self, .insert = replayInsert, .remove = replayRemove };
+    const cursor = switch (which) {
+        .undo => try self.undo.undo(*Editor, target),
+        .redo => try self.undo.redo(*Editor, target),
+    } orelse return;
+    self.anchor = null;
+    self.setCursor(cursor);
+    self.follow_cursor = true;
+    self.modified = self.undo.isModified();
+}
+
+fn replayInsert(self: *Editor, offset: usize, text: []const u8) Allocator.Error!void {
+    const row = self.rope.lineOf(offset);
+    try self.rope.insert(offset, text);
+    self.invalidateHighlight(row);
+}
+
+fn replayRemove(self: *Editor, start: usize, end: usize) Allocator.Error!void {
+    const row = self.rope.lineOf(start);
+    try self.rope.delete(start, end);
+    self.invalidateHighlight(row);
+}
+
+fn dispatchKey(self: *Editor, key: Key) !void {
     const left_keys = [_]u21{ Key.left, Key.kp_left };
     const right_keys = [_]u21{ Key.right, Key.kp_right };
     const up_keys = [_]u21{ Key.up, Key.kp_up };
@@ -207,7 +267,10 @@ pub fn handleKey(self: *Editor, key: Key) !void {
     self.follow_cursor = true;
 
     if (key.matches('c', ctrl)) return self.copy();
-    if (key.matches('x', ctrl)) return self.cut();
+    if (key.matches('x', ctrl)) {
+        self.undo.setMode(.plain);
+        return self.cut();
+    }
     if (key.matches('v', ctrl) or key.matchesAny(&insert_keys, shift)) return self.pasteClipboard();
     if (key.matchesAny(&insert_keys, ctrl)) return self.copyLineToClipboard();
     if (key.matchesAny(&delete_keys, shift)) return self.cutLine();
@@ -225,8 +288,14 @@ pub fn handleKey(self: *Editor, key: Key) !void {
     if (key.matches('/', ctrl) or (key.codepoint == 0x1f and key.mods.eql(none))) return self.toggleComment();
     if (key.matchesAny(&enter_keys, ctrl)) return self.insertLineAfter();
     if (key.matchesAny(&enter_keys, ctrl_shift)) return self.insertLineBefore();
-    if (key.matches(Key.backspace, ctrl)) return self.deleteWordBackward();
-    if (key.matchesAny(&delete_keys, ctrl)) return self.deleteWordForward();
+    if (key.matches(Key.backspace, ctrl)) {
+        self.undo.setMode(.plain);
+        return self.deleteWordBackward();
+    }
+    if (key.matchesAny(&delete_keys, ctrl)) {
+        self.undo.setMode(.plain);
+        return self.deleteWordForward();
+    }
 
     // Movement; with Shift it extends the selection.
     if (moveModifier(key, &left_keys, none)) |extend| {
@@ -285,16 +354,22 @@ pub fn handleKey(self: *Editor, key: Key) !void {
         return self.insertNewline();
     }
     if (key.matches(Key.backspace, none)) {
+        // LiteIDE unindents (an edit block) when the character before the
+        // cursor is a space; otherwise this is a plain deletion.
+        if (self.selection() == null and self.col > 0 and (try self.loadLine(self.row))[self.col - 1] == ' ') {
+            return self.unindent();
+        }
+        self.undo.setMode(.plain);
         if (try self.deleteSelection()) return;
-        // LiteIDE unindents when the character before the cursor is a space.
-        if (self.col > 0 and (try self.loadLine(self.row))[self.col - 1] == ' ') return self.unindent();
         return self.deleteBackward();
     }
     if (key.matches(Key.backspace, shift)) {
+        self.undo.setMode(.plain);
         if (try self.deleteSelection()) return;
         return self.deleteBackward();
     }
     if (key.matchesAny(&delete_keys, none)) {
+        self.undo.setMode(.plain);
         if (try self.deleteSelection()) return;
         return self.deleteForward();
     }
@@ -311,6 +386,7 @@ pub fn handleKey(self: *Editor, key: Key) !void {
         // Ctrl+Alt with text is AltGr on some systems, so it types.
         const shortcut = key.mods.ctrl != key.mods.alt;
         if (!shortcut and isPrintable(text)) {
+            self.undo.setMode(.plain);
             _ = try self.deleteSelection();
             return self.insertText(text);
         }
@@ -352,12 +428,17 @@ pub fn paste(self: *Editor, text: []const u8) !void {
     }
     if (normalized.items.len == 0) return;
     self.follow_cursor = true;
+
+    const own_action = self.undo.open == null;
+    if (own_action) self.beginAction();
+    errdefer if (own_action) self.endAction() catch {};
     _ = try self.deleteSelection();
 
     const offset = self.cursorOffset();
     try self.insertAt(offset, normalized.items);
     self.setCursor(offset + normalized.items.len);
     self.markModified();
+    if (own_action) try self.endAction();
 }
 
 /// Moves the cursor to a 0-based line and byte column, clamped to the text
@@ -617,17 +698,32 @@ fn scrollBy(self: *Editor, delta: isize) void {
 // Editing
 // ---------------------------------------------------------------------------
 
-/// All text changes go through `insertAt` and `deleteRange`.
+/// All text changes go through `insertAt` and `deleteRange`, which record
+/// them in the open undo action.
 fn insertAt(self: *Editor, offset: usize, text: []const u8) !void {
-    const row = self.rope.lineOf(offset);
-    try self.rope.insert(offset, text);
-    self.invalidateHighlight(row);
+    if (text.len == 0) return;
+    const recording = self.undo.open != null;
+    if (recording) try self.undo.reserve();
+    const owned: []u8 = if (recording) try self.allocator.dupe(u8, text) else &.{};
+    errdefer self.allocator.free(owned);
+    try self.replayInsert(offset, text);
+    if (recording) self.undo.record(.insert, offset, owned);
 }
 
 fn deleteRange(self: *Editor, start: usize, end: usize) !void {
-    const row = self.rope.lineOf(start);
-    try self.rope.delete(start, end);
-    self.invalidateHighlight(row);
+    if (start == end) return;
+    const recording = self.undo.open != null;
+    var removed: std.ArrayList(u8) = .empty;
+    defer removed.deinit(self.allocator);
+    if (recording) {
+        try self.undo.reserve();
+        try removed.ensureTotalCapacityPrecise(self.allocator, end - start);
+        try self.rope.appendRange(self.allocator, start, end, &removed);
+    }
+    const owned: []u8 = if (recording) try removed.toOwnedSlice(self.allocator) else &.{};
+    errdefer self.allocator.free(owned);
+    try self.replayRemove(start, end);
+    if (recording) self.undo.record(.remove, start, owned);
 }
 
 fn invalidateHighlight(self: *Editor, row: usize) void {
@@ -1957,4 +2053,92 @@ test "duplicate keeps the original selection" {
     try press(&editor, 'd', .{ .ctrl = true, .shift = true });
     try expectText(&editor, "ababc");
     try expectSelection(&editor, 0, 2);
+}
+
+fn typeText(editor: *Editor, text: []const u8) !void {
+    for (text) |*c| try editor.handleKey(.{ .codepoint = c.*, .text = c[0..1] });
+}
+
+test "undo/redo: typing is one step, Enter is its own step" {
+    var editor = try editorWithText("");
+    defer editor.deinit();
+    try typeText(&editor, "abc");
+    try press(&editor, Key.enter, .{});
+    try typeText(&editor, "de");
+    try expectText(&editor, "abc\nde");
+    try testing.expect(editor.modified);
+
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "abc\n");
+    try expectCursor(&editor, 1, 0);
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "abc");
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "");
+    try expectCursor(&editor, 0, 0);
+    try testing.expect(!editor.modified);
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "");
+
+    try press(&editor, 'y', .{ .ctrl = true });
+    try expectText(&editor, "abc");
+    try expectCursor(&editor, 0, 3);
+    try press(&editor, 'z', .{ .ctrl = true, .shift = true });
+    try press(&editor, 'y', .{ .ctrl = true });
+    try expectText(&editor, "abc\nde");
+    try expectCursor(&editor, 1, 2);
+}
+
+test "undo restores the cursor of a line command and the saved state" {
+    var editor = try editorWithText("one\ntwo");
+    defer editor.deinit();
+    editor.row = 1;
+    editor.col = 2;
+    try press(&editor, Key.up, .{ .ctrl = true, .shift = true });
+    try expectText(&editor, "two\none");
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "one\ntwo");
+    try expectCursor(&editor, 1, 2);
+    try testing.expect(!editor.modified);
+
+    try press(&editor, 'y', .{ .ctrl = true });
+    editor.undo.markSaved();
+    editor.modified = false;
+    try press(&editor, 'z', .{ .ctrl = true });
+    try testing.expect(editor.modified);
+    try press(&editor, 'y', .{ .ctrl = true });
+    try testing.expect(!editor.modified);
+}
+
+test "backspaces merge after an edit; undo puts the cursor after the restored text" {
+    var editor = try editorWithText("hello");
+    defer editor.deinit();
+    editor.moveToLineEnd();
+    try typeText(&editor, "!");
+    for (0..4) |_| try press(&editor, Key.backspace, .{});
+    try expectText(&editor, "he");
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "hello!");
+    try expectCursor(&editor, 0, 6);
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "hello");
+}
+
+test "replacing a selection by typing, and paste, are one step each" {
+    var clipboard: Clipboard = .init(testing.allocator);
+    defer clipboard.deinit();
+    var editor = try editorWithText("abc");
+    defer editor.deinit();
+    editor.clipboard = &clipboard;
+    try press(&editor, 'a', .{ .ctrl = true });
+    try press(&editor, 'c', .{ .ctrl = true });
+    try typeText(&editor, "x");
+    try expectText(&editor, "x");
+    try editor.paste("1\n2");
+    try expectText(&editor, "x1\n2");
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "x");
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "abc");
+    try expectCursor(&editor, 0, 3);
 }

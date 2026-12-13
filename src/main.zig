@@ -104,4 +104,5 @@ test {
     _ = @import("diagnostics.zig");
     _ = @import("syntax.zig");
     _ = @import("Clipboard.zig");
+    _ = @import("UndoStack.zig");
 }

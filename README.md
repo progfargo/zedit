@@ -38,6 +38,8 @@ downloaded by `zig build`.
 | Ctrl+← / Ctrl+→ | editor | previous / next word; with Shift, select |
 | Ctrl+Home / Ctrl+End | editor | start / end of the file; with Shift, select |
 | Ctrl+A | editor | select all |
+| Ctrl+Z | editor | undo |
+| Ctrl+Y, Ctrl+Shift+Z | editor | redo |
 | Ctrl+C / Ctrl+X | editor | copy / cut the selection |
 | Ctrl+V, Shift+Ins | editor | paste |
 | Ctrl+Ins / Shift+Del | editor | copy / cut the selection, or the whole line |
@@ -78,6 +80,11 @@ downloaded by `zig build`.
   and also sent to the terminal's clipboard with OSC 52, so they can be
   pasted in other programs where the terminal allows it. Text copied
   elsewhere is pasted with the terminal's own paste key (bracketed paste).
+- **Undo:** follows QTextDocument, which LiteIDE uses. Every command is one
+  step and undo returns the cursor to where the command started. Consecutive
+  typing, Backspace or Delete merge into one step while they stay contiguous;
+  a new line, another kind of edit, or saving starts a new step. Undoing back
+  to the saved state clears the modified mark.
 - **Line commands and brackets:** follow LiteIDE's editor actions. Ctrl+E
   ignores brackets in strings and comments. Ctrl+/ puts Zig comments after
   the indentation with a space (as LiteIDE does for Go) and C/C++ comments at
@@ -115,7 +122,7 @@ downloaded by `zig build`.
 - [x] `zig build` / `run` / `test` from the editor, with jump-to-error
 - [ ] Choosing other build steps (`zig build -l`) and build options
 - [ ] Multiple open files (tabs)
-- [ ] Undo / redo
+- [x] Undo / redo
 - [x] Selection, copy, cut, paste
 - [x] Syntax highlighting (Zig, C, C++)
 - [ ] Search in file and in project
