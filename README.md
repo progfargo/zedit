@@ -22,6 +22,9 @@ downloaded by `zig build`.
 | Key | Where | Action |
 |---|---|---|
 | F6 | anywhere | move the focus to the next panel |
+| Ctrl+B / Ctrl+R / Ctrl+T | anywhere | `zig build` / `zig build run` / `zig build test` |
+| F8 | anywhere | stop the running build (press again to kill) |
+| F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
 | Ctrl+S | anywhere | save |
 | Ctrl+Q | anywhere | quit (press twice if there are unsaved changes) |
 | ↑ ↓ PgUp PgDn Home End | file tree | move the selection |
@@ -30,7 +33,9 @@ downloaded by `zig build`.
 | arrows, Home, End, PgUp, PgDn | editor | move the cursor |
 | Enter | editor | new line, keeping the indentation |
 | Tab | editor | indent (tab or spaces, matching the file) |
-| ↑ ↓ Home End | output | scroll |
+| ↑ ↓ PgUp PgDn Home End | output | select a line |
+| Enter | output | open the selected error location, or send the input line |
+| typing, Ctrl+D | output | input for a running program; Ctrl+D closes its stdin |
 
 ## Behavior
 
@@ -50,12 +55,20 @@ downloaded by `zig build`.
   files in read-only directories are overwritten in place instead.
 - **File tree:** shows hidden files; symlinks to folders behave as folders;
   names are escaped before they reach the terminal.
+- **Building:** `zig build` runs in the folder zedit was opened on, without
+  blocking the editor. The open file is saved first. stdout and stderr share
+  one pipe, so their order is kept; ANSI escape sequences are removed and
+  carriage returns behave like in a terminal. Compiler locations
+  (`file:line:col: error:`) can be opened from the output. A running program
+  can read typed input. Stopping signals the whole process group, so programs
+  started by `zig build run` stop too.
 - **Colors:** truecolor, 16-color or none (`NO_COLOR`), chosen from what the
   terminal reports.
 
 ## Roadmap
 
-- [ ] `zig build` / `run` / `test` from the editor, with jump-to-error
+- [x] `zig build` / `run` / `test` from the editor, with jump-to-error
+- [ ] Choosing other build steps (`zig build -l`) and build options
 - [ ] Multiple open files (tabs)
 - [ ] Undo / redo
 - [ ] Selection, copy, cut

@@ -22,7 +22,15 @@ const Event = union(enum) {
     winsize: vaxis.Winsize,
     /// Allocated with the paste allocator; freed after handling.
     paste: []const u8,
+    /// Posted by the build runner when it has new output or has finished.
+    build_update,
 };
+
+fn wakeLoop(context: ?*anyopaque) void {
+    const loop: *vaxis.Loop(Event) = @ptrCast(@alignCast(context.?));
+    // If the queue is full the main loop is busy anyway and will poll.
+    _ = loop.tryPostEvent(.build_update) catch {};
+}
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -45,6 +53,8 @@ pub fn main(init: std.process.Init) !void {
     var loop: vaxis.Loop(Event) = .init(io, &tty, &vx);
     try loop.start();
     defer loop.stop();
+    app.runner.waker = .{ .context = &loop, .wake = wakeLoop };
+    defer app.shutdown();
 
     try vx.enterAltScreen(tty.writer());
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
@@ -55,6 +65,7 @@ pub fn main(init: std.process.Init) !void {
 
     app.theme = Theme.select(vx.caps);
     app.editor.width_method = vx.caps.unicode;
+    app.output.width_method = vx.caps.unicode;
 
     var frame_arena: std.heap.ArenaAllocator = .init(gpa);
     defer frame_arena.deinit();
@@ -67,7 +78,9 @@ pub fn main(init: std.process.Init) !void {
                 defer gpa.free(text);
                 app.handlePaste(text);
             },
+            .build_update => {},
         }
+        app.pollBuild();
 
         _ = frame_arena.reset(.retain_capacity);
         const win = vx.window();
@@ -82,4 +95,5 @@ test {
     _ = @import("text_layout.zig");
     _ = @import("Editor.zig");
     _ = @import("file_save.zig");
+    _ = @import("diagnostics.zig");
 }

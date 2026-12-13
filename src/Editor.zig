@@ -220,6 +220,17 @@ pub fn paste(self: *Editor, text: []const u8) !void {
     self.goal_column = null;
 }
 
+/// Moves the cursor to a 0-based line and byte column, clamped to the text
+/// and snapped to the start of the unit containing the column, and scrolls so
+/// the line is in the middle of the view.
+pub fn goTo(self: *Editor, row: usize, byte_column: usize) !void {
+    self.row = @min(row, self.rope.lineCount() - 1);
+    const line = try self.loadLine(self.row);
+    self.col = if (byte_column >= line.len) line.len else text_layout.prevBoundary(line, byte_column + 1);
+    self.goal_column = null;
+    self.scroll_row = self.row -| self.view_height / 2;
+}
+
 fn moveLeft(self: *Editor) !void {
     if (self.col > 0) {
         const line = try self.loadLine(self.row);

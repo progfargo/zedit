@@ -19,6 +19,8 @@ pub const Theme = struct {
     message_success: Style,
     message_warning: Style,
     message_error: Style,
+    /// Commands zedit runs ("$ zig build") and the input prompt.
+    message_command: Style,
 
     pub fn select(caps: vaxis.Vaxis.Capabilities) Theme {
         if (caps.no_color) return monochrome;
@@ -46,6 +48,7 @@ pub const truecolor: Theme = .{
     .message_success = .{ .fg = rgb(0x5fa857) },
     .message_warning = .{ .fg = rgb(0xc89a2c) },
     .message_error = .{ .fg = rgb(0xd9534f), .bold = true },
+    .message_command = .{ .fg = rgb(0x4fa3e0), .bold = true },
 };
 
 const black = 0;
@@ -70,6 +73,7 @@ pub const basic16: Theme = .{
     .message_success = .{ .fg = .{ .index = green } },
     .message_warning = .{ .fg = .{ .index = yellow } },
     .message_error = .{ .fg = .{ .index = red }, .bold = true },
+    .message_command = .{ .fg = .{ .index = cyan }, .bold = true },
 };
 
 pub const monochrome: Theme = .{
@@ -85,4 +89,5 @@ pub const monochrome: Theme = .{
     .message_success = .{},
     .message_warning = .{ .bold = true },
     .message_error = .{ .bold = true },
+    .message_command = .{ .bold = true },
 };
