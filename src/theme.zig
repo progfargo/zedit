@@ -31,6 +31,8 @@ pub const Theme = struct {
     find_match: Style,
     /// Text fields such as the find panel's inputs.
     input: Style,
+    /// The match in a File Search result line.
+    search_highlight: Style,
     /// One style per LiteIDE color-scheme entry.
     syntax: SyntaxStyles,
 
@@ -66,6 +68,8 @@ pub const truecolor: Theme = .{
     .selection = .{ .bg = rgb(0x264f78) },
     .find_match = .{ .ul = rgb(0xc89a2c), .ul_style = .single },
     .input = .{ .fg = rgb(0xdcdfe4), .bg = rgb(0x2c313a) },
+    // LiteIDE's result highlight color (56, 169, 235).
+    .search_highlight = .{ .fg = rgb(0x1c1f24), .bg = rgb(0x38a9eb) },
     // LiteIDE's default scheme assigns the categories below; its colors are
     // for a white background, so these are mid-tones in the same hues.
     // Function, FuncDecl and Symbol are plain text there.
@@ -115,6 +119,7 @@ pub const basic16: Theme = .{
     .selection = .{ .reverse = true },
     .find_match = .{ .ul_style = .single },
     .input = .{ .ul_style = .single },
+    .search_highlight = .{ .reverse = true },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .fg = .{ .index = blue }, .bold = true },
@@ -152,6 +157,7 @@ pub const monochrome: Theme = .{
     .selection = .{ .reverse = true },
     .find_match = .{ .ul_style = .single },
     .input = .{ .ul_style = .single },
+    .search_highlight = .{ .reverse = true },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .bold = true },

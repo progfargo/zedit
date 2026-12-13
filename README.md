@@ -36,6 +36,8 @@ downloaded by `zig build`.
 | Ctrl+H | anywhere | open the find panel in replace mode (needs a terminal that tells Ctrl+H from Backspace) |
 | F3, Ctrl+G / Shift+F3, Ctrl+Shift+G | anywhere | find next / previous |
 | Escape | anywhere | close the find panel |
+| Ctrl+Shift+F | anywhere | File Search form (needs a terminal that tells it from Ctrl+F; otherwise Alt+2, then Alt+N) |
+| Alt+1 / Alt+2 | anywhere | show the Output / Search Result panel at the bottom |
 | ↑ ↓ PgUp PgDn Home End | file tree | move the selection |
 | Enter | file tree | open a file, or expand/collapse a folder |
 | → ← | file tree | expand / collapse; ← on a file selects its folder |
@@ -70,6 +72,13 @@ downloaded by `zig build`.
 | Tab | find panel | switch between the find and replace fields |
 | Alt+W / Alt+C / Alt+R / Alt+A | find panel | toggle whole word / match case / regular expression / wrap around |
 | Alt+H | find panel | show or hide the replace field |
+| Enter | search form | search (search and directory fields) |
+| Tab, ↑ ↓ | search form | next field; pick from the field's history |
+| Alt+W / Alt+C / Alt+R / Alt+S / Alt+U | search form | toggle whole word / match case / regular expression / subdirectories / auto switch |
+| Alt+D | search form | directory of the open file |
+| ↑ ↓ PgUp PgDn Home End, ← → | search results | move; collapse / expand a file |
+| Enter | search results | open the result (or collapse/expand a file) |
+| Escape / Alt+N | search results | cancel the running search / new search |
 
 ## Behavior
 
@@ -116,6 +125,21 @@ downloaded by `zig build`.
   centers it (the last line stays at the bottom of the view), and an invalid
   number leaves the popup open. LiteIDE's other Quick Open filters (files,
   symbols) and its navigation history are not there yet.
+- **File Search:** follows LiteIDE's File Search in its Search Result
+  window. The form's defaults are LiteIDE's (whole word, match case and
+  regular expression off; subdirectories and auto switch on; the directory
+  starts at the home folder and auto switch moves it to the open file's
+  folder), except that the filter list starts with `*.zig;*.zon` instead of
+  `*.go`. The open file is saved before searching, as LiteIDE saves all
+  editors. The search runs in the background: in each folder the files
+  matching the filter come first, then the subfolders, sorted by name;
+  hidden entries, links to files and files that look binary are skipped.
+  Results are grouped by file; Enter opens one at the match, centered.
+  Plain-text whole word uses the find panel's rule; a regular expression
+  with whole word becomes `\b...\b`. To avoid hangs, folders reached again
+  through links are not searched twice, empty matches are skipped and the
+  search stops after 200000 results. Invalid expressions are reported
+  (LiteIDE silently finds nothing).
 - **Find and replace:** follows LiteIDE's find panel. The options default to
   LiteIDE's: whole word, match case and wrap around on, regular expression
   off; they last for the session (LiteIDE saves them). Matches stay within a
@@ -156,7 +180,7 @@ downloaded by `zig build`.
 - [x] Selection, copy, cut, paste
 - [x] Syntax highlighting (Zig, C, C++)
 - [x] Find and replace in the file
-- [ ] Search in the project (LiteIDE File Search, Ctrl+Shift+F)
+- [x] Search in files (LiteIDE File Search)
 - [ ] ZLS: diagnostics, completion, go to definition, outline
 - [ ] Refresh the file tree; detect files changed on disk
 - [ ] Save As / new file

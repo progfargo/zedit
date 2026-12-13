@@ -22,6 +22,9 @@ const BuildRunner = @import("BuildRunner.zig");
 const Clipboard = @import("Clipboard.zig");
 const FindPanel = @import("FindPanel.zig");
 const QuickOpen = @import("QuickOpen.zig");
+const FileSearch = @import("FileSearch.zig");
+const SearchPanel = @import("SearchPanel.zig");
+const Regex = @import("Regex.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -40,6 +43,15 @@ runner: BuildRunner,
 clipboard: Clipboard,
 find: FindPanel,
 quick_open: QuickOpen,
+file_search: FileSearch,
+search_panel: SearchPanel,
+/// What the bottom panel shows; LiteIDE's output tool windows.
+bottom: Bottom = .output,
+/// Where File Search starts (QDir::homePath); set by main.zig.
+home_dir: []const u8 = "",
+/// Scratch lists for results collected from `file_search`.
+search_files: std.ArrayList([]u8) = .empty,
+search_matches: std.ArrayList(FileSearch.Match) = .empty,
 
 /// Replaced by main.zig once the terminal's capabilities are known.
 theme: Theme = theme_module.basic16,
@@ -58,6 +70,8 @@ queued_command: ?BuildRunner.Command = null,
 build_started: std.Io.Timestamp = undefined,
 /// Scratch buffer for output collected from the runner.
 build_output: std.ArrayList(u8) = .empty,
+
+pub const Bottom = enum { output, search };
 
 pub const Focus = enum {
     tree,
@@ -80,6 +94,8 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
     errdefer tree.deinit();
     var editor = try Editor.init(allocator);
     errdefer editor.deinit();
+    var search_panel = try SearchPanel.init(allocator);
+    errdefer search_panel.deinit();
 
     var app: App = .{
         .allocator = allocator,
@@ -91,6 +107,8 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .clipboard = Clipboard.init(allocator),
         .find = FindPanel.init(allocator),
         .quick_open = QuickOpen.init(allocator),
+        .file_search = FileSearch.init(allocator, io),
+        .search_panel = search_panel,
     };
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
     return app;
@@ -104,6 +122,10 @@ pub fn deinit(self: *App) void {
     self.clipboard.deinit();
     self.find.deinit();
     self.quick_open.deinit();
+    self.file_search.deinit();
+    self.search_panel.deinit();
+    self.search_files.deinit(self.allocator);
+    self.search_matches.deinit(self.allocator);
     self.build_output.deinit(self.allocator);
     self.* = undefined;
 }
@@ -112,6 +134,7 @@ pub fn deinit(self: *App) void {
 /// runner wakes the loop.
 pub fn shutdown(self: *App) void {
     self.runner.shutdown();
+    self.file_search.stop();
 }
 
 /// Errors are reported in the output panel; the program keeps running.
@@ -131,6 +154,12 @@ pub fn handlePaste(self: *App, text: []const u8) void {
     }
     if (self.focus == .find) {
         self.find.paste(text) catch |err| {
+            self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+        };
+        return;
+    }
+    if (self.focus == .output and self.bottom == .search) {
+        self.search_panel.paste(text) catch |err| {
             self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
         };
         return;
@@ -183,6 +212,12 @@ fn dispatchKey(self: *App, key: Key) !void {
     // Windows; legacy terminals send it as Backspace), Escape closes.
     // LiteIDE liteeditor: Go to Line "Ctrl+L", through Quick Open.
     if (key.matches('l', .{ .ctrl = true })) return self.quick_open.showLines(self.editor.lineCount());
+    // LiteIDE File Search "Ctrl+Shift+F" (legacy terminals send it as
+    // Ctrl+F; Alt+2 then Alt+N reaches the form too).
+    if (key.matches('f', .{ .ctrl = true, .shift = true })) return self.showFileSearch();
+    // The output tool windows; LiteIDE numbers them by plugin load order.
+    if (key.matches('1', .{ .alt = true })) return self.showBottom(.output);
+    if (key.matches('2', .{ .alt = true })) return self.showBottom(.search);
     if (key.matches('f', .{ .ctrl = true })) return self.showFind(false);
     if (key.matches('h', .{ .ctrl = true })) return self.showFind(true);
     if (key.matches(Key.f3, .{}) or key.matches('g', .{ .ctrl = true })) return self.findNext(false);
@@ -202,7 +237,13 @@ fn dispatchKey(self: *App, key: Key) !void {
             .replace_all => try self.replace(true),
             .close => self.hideFind(),
         },
-        .output => switch (try self.output.handleKey(key)) {
+        .output => if (self.bottom == .search) switch (try self.search_panel.handleKey(key)) {
+            .none => {},
+            .start => try self.startFileSearch(),
+            .cancel => self.cancelFileSearch(),
+            .current_folder => try self.searchCurrentFolder(),
+            .open => |index| try self.openSearchResult(index),
+        } else switch (try self.output.handleKey(key)) {
             .none => {},
             .jump => |location| try self.jumpTo(location),
             .send_input => |line| try self.runner.writeInput(line),
@@ -212,6 +253,73 @@ fn dispatchKey(self: *App, key: Key) !void {
             },
         },
     }
+}
+
+fn showBottom(self: *App, bottom: Bottom) void {
+    self.bottom = bottom;
+    self.focus = .output;
+}
+
+/// The directory of the open file, as QFileInfo::path gives it.
+fn editorDir(self: *App) ?[]const u8 {
+    const path = self.editor.path orelse return null;
+    return std.fs.path.dirname(path) orelse ".";
+}
+
+/// FileSearchManager::newSearch with the file system search.
+fn showFileSearch(self: *App) !void {
+    var selection: std.ArrayList(u8) = .empty;
+    defer selection.deinit(self.allocator);
+    if (self.editor.selection() != null) try self.editor.findSeed(&selection);
+    try self.search_panel.showForm(selection.items, self.editorDir(), self.home_dir);
+    self.showBottom(.search);
+}
+
+/// FileSearch::currentDir.
+fn searchCurrentFolder(self: *App) !void {
+    if (self.editorDir()) |dir| try self.search_panel.setDirectory(dir);
+}
+
+/// FileSearch::findInFiles.
+fn startFileSearch(self: *App) !void {
+    const options = self.search_panel.options();
+    if (options.text.len == 0 or options.path.len == 0) return;
+    // saveAllEditors
+    if (self.editor.modified and self.editor.path != null) try self.save();
+    var diagnostic: Regex.Diagnostic = .{};
+    self.file_search.start(options, &diagnostic) catch |err| switch (err) {
+        error.InvalidPattern => return self.search_panel.searchFailed(diagnostic.message),
+        else => return err,
+    };
+    try self.search_panel.searchStarted();
+}
+
+fn cancelFileSearch(self: *App) void {
+    if (!self.file_search.running) return;
+    self.file_search.canceled.store(true, .release);
+}
+
+fn pollFileSearch(self: *App) !void {
+    if (!self.file_search.running) return;
+    const canceled = self.file_search.canceled.load(.acquire);
+    const progress = try self.file_search.poll(&self.search_files, &self.search_matches) orelse return;
+    defer {
+        self.search_files.clearRetainingCapacity();
+        self.search_matches.clearRetainingCapacity();
+    }
+    self.search_panel.addResults(self.search_files.items, self.search_matches.items) catch |err| {
+        for (self.search_files.items) |path| self.allocator.free(path);
+        for (self.search_matches.items) |match| self.allocator.free(match.text);
+        return err;
+    };
+    if (progress.finished) self.search_panel.searchFinished(progress, canceled);
+}
+
+/// FileSearchManager::activated: the result's line, centered, with the
+/// cursor at the match.
+fn openSearchResult(self: *App, index: usize) !void {
+    const match = self.search_panel.matches.items[index];
+    try self.openAt(self.search_panel.filePath(index), match.line - 1, match.column);
 }
 
 /// LiteFindPlugin::find and ::replace.
@@ -316,6 +424,8 @@ fn requestQuit(self: *App) void {
 /// first; if a command is running, `run` (BuildAndRun, killold) stops it and
 /// starts afterwards, the others refuse.
 fn startBuild(self: *App, command: BuildRunner.Command) !void {
+    // LiteBuild shows its output window.
+    self.bottom = .output;
     self.output.clear();
     if (self.runner.running) {
         if (command != .run) {
@@ -362,6 +472,9 @@ fn commandLine(command: BuildRunner.Command) []const u8 {
 pub fn pollBuild(self: *App) void {
     self.pollBuildOrFail() catch |err| {
         self.output.print(.err, "Error: {s}", .{@errorName(err)});
+    };
+    self.pollFileSearch() catch |err| {
+        self.output.print(.err, "File search: {s}", .{@errorName(err)});
     };
 }
 
@@ -414,6 +527,12 @@ fn jumpTo(self: *App, location: OutputPanel.Location) !void {
         try std.fs.path.join(self.allocator, &.{ root, location.path });
     defer self.allocator.free(path);
 
+    try self.openAt(path, location.line - 1, location.column - 1);
+}
+
+/// Opens `path` (unless it is the open file) and puts the cursor on `row`
+/// at `byte_column`, centered.
+fn openAt(self: *App, path: []const u8, row: usize, byte_column: usize) !void {
     const already_open = if (self.editor.path) |open_path| try self.samePath(open_path, path) else false;
     if (!already_open) {
         if (self.editor.modified) {
@@ -422,7 +541,7 @@ fn jumpTo(self: *App, location: OutputPanel.Location) !void {
         }
         try self.editor.open(self.io, path);
     }
-    try self.editor.goTo(location.line - 1, location.column - 1);
+    try self.editor.goTo(row, byte_column);
     self.focus = .editor;
 }
 
@@ -472,12 +591,17 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
         self.find.draw(find_win, self.theme, self.focus == .find);
     }
 
-    const output_title = if (self.runner.running)
-        try std.fmt.allocPrint(arena, " Output: {s} (running, F8 stops) ", .{commandLine(self.build_command)})
-    else
-        " Output ";
-    const output_win = self.panel(win, tree_width, editor_height + find_height, editor_width, output_height, output_title, .output);
-    self.output.draw(output_win, self.theme, self.focus == .output);
+    if (self.bottom == .search) {
+        const search_win = self.panel(win, tree_width, editor_height + find_height, editor_width, output_height, " Search Result (Alt+1 output) ", .output);
+        try self.search_panel.draw(search_win, self.theme, self.focus == .output, arena);
+    } else {
+        const output_title = if (self.runner.running)
+            try std.fmt.allocPrint(arena, " Output: {s} (running, F8 stops) ", .{commandLine(self.build_command)})
+        else
+            " Output ";
+        const output_win = self.panel(win, tree_width, editor_height + find_height, editor_width, output_height, output_title, .output);
+        self.output.draw(output_win, self.theme, self.focus == .output);
+    }
 
     if (self.quick_open.visible) {
         self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
