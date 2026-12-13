@@ -1,0 +1,18 @@
+.{
+    .name = .zedit,
+    .version = "0.0.0",
+    .fingerprint = 0xd5310e7572444e3e,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .vaxis = .{
+            .url = "git+https://github.com/rockorager/libvaxis#93a97e1edbfc7c2e21d47c877370c91f45d0d5ef",
+            .hash = "vaxis-0.6.0-BWNV_ORSDwAOODKgJqHiN_r6HEwUx2ztUeIGKInJIZpv",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

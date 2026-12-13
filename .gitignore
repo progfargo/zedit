@@ -1,0 +1,7 @@
+# Zig build cache and build output
+.zig-cache/
+zig-out/
+
+# Zig 0.17 downloads dependencies into this folder inside the project.
+# It can always be recreated from the url + hash in build.zig.zon.
+zig-pkg/

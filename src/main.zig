@@ -1,0 +1,85 @@
+//! zedit: a terminal IDE for Zig.
+//!
+//! Usage: zedit [folder]   (defaults to the current folder)
+
+const std = @import("std");
+const vaxis = @import("vaxis");
+const App = @import("App.zig");
+const Theme = @import("theme.zig").Theme;
+
+/// Restores the terminal before printing a panic message.
+pub const panic = vaxis.Panic;
+
+/// libvaxis logs to stderr, which would draw over the UI.
+pub const std_options: std.Options = .{
+    .log_scope_levels = &.{
+        .{ .scope = .vaxis, .level = .warn },
+    },
+};
+
+const Event = union(enum) {
+    key_press: vaxis.Key,
+    winsize: vaxis.Winsize,
+    /// Allocated with the paste allocator; freed after handling.
+    paste: []const u8,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    const root_path = if (args.len > 1) args[1] else ".";
+
+    // Before raw mode, so start-up errors print normally.
+    var app = try App.init(gpa, io, root_path);
+    defer app.deinit();
+
+    var tty_buffer: [4096]u8 = undefined;
+    var tty = try vaxis.Tty.init(io, &tty_buffer);
+    defer tty.deinit();
+
+    var vx = try vaxis.init(io, gpa, init.environ_map, .{});
+    defer vx.deinit(gpa, tty.writer());
+
+    var loop: vaxis.Loop(Event) = .init(io, &tty, &vx);
+    try loop.start();
+    defer loop.stop();
+
+    try vx.enterAltScreen(tty.writer());
+    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+
+    // Pastes arrive as one event, so newlines in them are not Enter presses.
+    vx.setPasteAllocator(gpa);
+    try vx.setBracketedPaste(tty.writer(), true);
+
+    app.theme = Theme.select(vx.caps);
+    app.editor.width_method = vx.caps.unicode;
+
+    var frame_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer frame_arena.deinit();
+
+    while (!app.should_quit) {
+        switch (try loop.nextEvent()) {
+            .key_press => |key| app.handleKey(key),
+            .winsize => |size| try vx.resize(gpa, tty.writer(), size),
+            .paste => |text| {
+                defer gpa.free(text);
+                app.handlePaste(text);
+            },
+        }
+
+        _ = frame_arena.reset(.retain_capacity);
+        const win = vx.window();
+        win.clear();
+        try app.draw(win, frame_arena.allocator());
+        try vx.render(tty.writer());
+    }
+}
+
+test {
+    _ = @import("Rope.zig");
+    _ = @import("text_layout.zig");
+    _ = @import("Editor.zig");
+    _ = @import("file_save.zig");
+}
