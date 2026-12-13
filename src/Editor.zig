@@ -13,6 +13,7 @@ const Theme = @import("theme.zig").Theme;
 const syntax = @import("syntax.zig");
 const Clipboard = @import("Clipboard.zig");
 const UndoStack = @import("UndoStack.zig");
+const search = @import("search.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -72,6 +73,8 @@ goal_column: ?usize = null,
 anchor: ?Pos = null,
 /// Shared with the other panels; null in tests that do not need it.
 clipboard: ?*Clipboard = null,
+/// Set while the find panel is open: its matches are marked.
+find_marks: ?*search.Finder = null,
 
 scroll_row: usize = 0,
 scroll_column: usize = 0,
@@ -584,6 +587,199 @@ fn selectedRows(self: Editor) struct { first: usize, last: usize } {
 }
 
 // ---------------------------------------------------------------------------
+// Find and replace (LiteIDE FindEditor)
+// ---------------------------------------------------------------------------
+
+/// What LiteIDE puts into the find field: the selection, or else the word
+/// under the cursor. Only the selection's first line is used, since the
+/// field holds one line.
+pub fn findSeed(self: *Editor, out: *std.ArrayList(u8)) !void {
+    if (self.selection()) |range| {
+        const row = self.rope.lineOf(range.start);
+        const end = @min(range.end, self.contentEnd(row));
+        if (end > range.start) try self.rope.appendRange(self.allocator, range.start, end, out);
+        return;
+    }
+    const line = try self.loadLine(self.row);
+    const word = wordUnderCursor(line, self.col);
+    try out.appendSlice(self.allocator, line[word.start..word.end]);
+}
+
+/// QTextCursor::select(WordUnderCursor): StartOfWord, then EndOfWord with
+/// Qt's word separators.
+fn wordUnderCursor(line: []const u8, col: usize) Range {
+    const isWordChar = struct {
+        fn f(c: u8) bool {
+            return !text_layout.isBlank(c) and !text_layout.isWordSeparator(c);
+        }
+    }.f;
+    var start = col;
+    // StartOfWord does not move at the end of a line after a blank or a
+    // separator.
+    const at_end_after_break = col == line.len and col > 0 and !isWordChar(line[col - 1]);
+    if (!at_end_after_break) {
+        while (start > 0 and isWordChar(line[start - 1])) start -= 1;
+    }
+    var end = start;
+    if (end < line.len) {
+        if (text_layout.isWordSeparator(line[end])) {
+            while (end < line.len and text_layout.isWordSeparator(line[end])) end += 1;
+        } else {
+            while (end < line.len and isWordChar(line[end])) end += 1;
+        }
+    }
+    return .{ .start = start, .end = end };
+}
+
+/// FindEditor::findHelper: searches from the end of the selection (or the
+/// start, backward), wrapping around if asked, and selects the match with
+/// the cursor at its end. Returns the new cursor position, or null if
+/// nothing was found.
+pub fn findNext(self: *Editor, finder: *search.Finder, backward: bool, wrap_around: bool) !?Pos {
+    const from = if (self.selection()) |range| (if (backward) range.start else range.end) else self.cursorOffset();
+    var found = try self.findFrom(finder, from, backward);
+    if (found == null and wrap_around) found = try self.findFrom(finder, if (backward) self.rope.len() + 1 else 0, backward);
+    const range = found orelse return null;
+    self.select(range.start, range.end);
+    self.follow_cursor = true;
+    return self.cursorPos();
+}
+
+/// QTextDocument::find from offset `from`. Every line counts one more
+/// position for its line break, as a QTextBlock does.
+fn findFrom(self: *Editor, finder: *search.Finder, from: usize, backward: bool) !?Range {
+    var pos = from;
+    if (backward) {
+        if (pos == 0) return null;
+        pos -= 1;
+    }
+    const line_count = self.rope.lineCount();
+    var row = self.rope.lineOf(@min(pos, self.rope.len()));
+    var offset: isize = @intCast(@min(pos - self.rope.lineStart(row), self.contentLength(row)));
+    if (!backward) {
+        while (row < line_count) : (row += 1) {
+            const line = try self.loadLine(row);
+            if (try finder.findInLine(line, offset, false)) |span| return self.lineRangeOf(row, span);
+            offset = 0;
+        }
+        return null;
+    }
+    const is_regex = finder.regex != null;
+    // A plain-text search starting on a line break starts before it.
+    if (!is_regex and offset == self.contentLength(row)) offset -= 1;
+    while (true) {
+        const line = try self.loadLine(row);
+        if (try finder.findInLine(line, offset, true)) |span| return self.lineRangeOf(row, span);
+        if (row == 0) return null;
+        row -= 1;
+        const len: isize = @intCast(self.contentLength(row));
+        offset = if (is_regex) len else len - 1;
+    }
+}
+
+fn lineRangeOf(self: Editor, row: usize, span: search.Span) Range {
+    const start = self.rope.lineStart(row);
+    return .{ .start = start + span.start, .end = start + span.end };
+}
+
+pub const ReplaceResult = struct {
+    replaced: usize,
+    /// Only for a limited count: whether the next match was selected.
+    next: enum { none, found, not_found } = .none,
+};
+
+/// FindEditor::replaceHelper: replaces matches from the selection start (or
+/// the cursor) onward, wrapping around to stop where it began, as one undo
+/// step. With a `limit`, the match after the last replaced one is selected.
+pub fn replace(self: *Editor, finder: *search.Finder, replace_text: []const u8, wrap_around: bool, limit: ?usize) !ReplaceResult {
+    self.beginAction();
+    var t = self.track();
+    const result = self.replaceLoop(finder, replace_text, wrap_around, limit, &t) catch |err| {
+        self.finishTracked(t, true);
+        self.endAction() catch {};
+        return err;
+    };
+    self.finishTracked(t, true);
+    self.follow_cursor = true;
+    try self.endAction();
+    return result;
+}
+
+fn replaceLoop(self: *Editor, finder: *search.Finder, replace_text: []const u8, wrap_around: bool, limit: ?usize, t: *Tracked) !ReplaceResult {
+    // LiteIDE tracks the start as a line and a column; replacements before
+    // it on its line move the column.
+    const start_row = self.row;
+    var start_column: isize = @intCast(self.col);
+    var from = self.cursorOffset();
+    if (self.selection()) |range| {
+        from = range.start;
+        start_column -= @intCast(range.end - range.start);
+    }
+
+    var result: ReplaceResult = .{ .replaced = 0 };
+    var wrap = wrap_around;
+    var found: ?Range = null;
+    var matched: std.ArrayList(u8) = .empty;
+    defer matched.deinit(self.allocator);
+    var replacement: std.ArrayList(u8) = .empty;
+    defer replacement.deinit(self.allocator);
+
+    while (true) {
+        if (found) |range| {
+            result.replaced += 1;
+            matched.clearRetainingCapacity();
+            try self.rope.appendRange(self.allocator, range.start, range.end, &matched);
+            const end_pos = self.posOf(range.end);
+            const before_start = end_pos.row == start_row and @as(isize, @intCast(end_pos.col)) < start_column;
+            if (before_start) start_column -= @intCast(matched.items.len);
+            replacement.clearRetainingCapacity();
+            try finder.replacement(matched.items, replace_text, &replacement);
+            try self.trackedDelete(t, range.start, range.end);
+            from = range.start + replacement.items.len;
+            try self.trackedInsert(t, range.start, replacement.items);
+            if (before_start) start_column += @intCast(replacement.items.len);
+        }
+        found = try self.findFrom(finder, from, false);
+        if (found == null and wrap) {
+            wrap = false;
+            found = try self.findFrom(finder, 0, false);
+        }
+        if (found) |range| {
+            if (wrap_around and !wrap) {
+                const end_pos = self.posOf(range.end);
+                const start_col = @as(isize, @intCast(end_pos.col)) - @as(isize, @intCast(range.end - range.start));
+                if (end_pos.row > start_row or (end_pos.row == start_row and start_col >= start_column)) break;
+            }
+        }
+        if (limit) |n| {
+            if (result.replaced >= n) {
+                if (found) |range| {
+                    t.* = .{ .cursor = range.end, .anchor = range.start };
+                    result.next = .found;
+                } else result.next = .not_found;
+                break;
+            }
+        }
+        if (found == null) break;
+    }
+    return result;
+}
+
+/// Matches of the find panel's pattern on one line, as LiteIDE outlines
+/// them.
+fn findMarks(self: *Editor, line: []const u8, arena: Allocator) ![]const search.Span {
+    const finder = self.find_marks orelse return &.{};
+    var marks: std.ArrayList(search.Span) = .empty;
+    var pos: usize = 0;
+    while (try finder.markInLine(line, pos)) |span| {
+        try marks.append(arena, span);
+        if (span.end <= pos) break;
+        pos = span.end;
+    }
+    return marks.items;
+}
+
+// ---------------------------------------------------------------------------
 // Movement
 // ---------------------------------------------------------------------------
 
@@ -609,51 +805,16 @@ fn moveRight(self: *Editor) !void {
     self.goal_column = null;
 }
 
-/// Qt's word boundaries (QTextLayout::nextCursorPosition with SkipWords): a
-/// run of word characters or of separators, then any whitespace. At the end
-/// of a line it moves to the start of the next.
-fn wordRight(line: []const u8, col: usize) usize {
-    var i = col;
-    if (i < line.len and isWordSeparator(line[i])) {
-        while (i < line.len and isWordSeparator(line[i])) i += 1;
-    } else {
-        while (i < line.len and !isBlank(line[i]) and !isWordSeparator(line[i])) i += 1;
-    }
-    while (i < line.len and isBlank(line[i])) i += 1;
-    return i;
-}
-
-/// QTextLayout::previousCursorPosition with SkipWords.
-fn wordLeft(line: []const u8, col: usize) usize {
-    var i = col;
-    while (i > 0 and isBlank(line[i - 1])) i -= 1;
-    if (i > 0 and isWordSeparator(line[i - 1])) {
-        while (i > 0 and isWordSeparator(line[i - 1])) i -= 1;
-    } else {
-        while (i > 0 and !isBlank(line[i - 1]) and !isWordSeparator(line[i - 1])) i -= 1;
-    }
-    return i;
-}
-
-/// QTextEngine::atWordSeparator.
-fn isWordSeparator(c: u8) bool {
-    return std.mem.indexOfScalar(u8, ".,?!@#$:;-<>[](){}=/+%&^*'\"`~|\\", c) != null;
-}
-
-fn isBlank(c: u8) bool {
-    return c == ' ' or c == '\t';
-}
-
 fn moveWordRight(self: *Editor) !void {
     const line = try self.loadLine(self.row);
     if (self.col >= line.len) return self.moveRight();
-    self.col = wordRight(line, self.col);
+    self.col = text_layout.wordRight(line, self.col);
     self.goal_column = null;
 }
 
 fn moveWordLeft(self: *Editor) !void {
     if (self.col == 0) return self.moveLeft();
-    self.col = wordLeft(try self.loadLine(self.row), self.col);
+    self.col = text_layout.wordLeft(try self.loadLine(self.row), self.col);
     self.goal_column = null;
 }
 
@@ -677,7 +838,7 @@ fn moveToRow(self: *Editor, new_row: usize) !void {
 fn moveHome(self: *Editor) !void {
     const line = try self.loadLine(self.row);
     var first: usize = 0;
-    while (first < line.len and isBlank(line[first])) first += 1;
+    while (first < line.len and text_layout.isBlank(line[first])) first += 1;
     self.col = if (self.col > 0 and self.col <= first) 0 else first;
     self.goal_column = null;
 }
@@ -944,7 +1105,7 @@ fn deleteWordBackward(self: *Editor) !void {
     if (try self.deleteSelection()) return;
     if (self.col == 0) return self.deleteBackward();
     const line = try self.loadLine(self.row);
-    const target = wordLeft(line, self.col);
+    const target = text_layout.wordLeft(line, self.col);
     var trail: usize = 0;
     while (self.col - trail > target and std.ascii.isWhitespace(line[self.col - trail - 1])) trail += 1;
     const start = if (trail > 0) self.col - trail else target;
@@ -959,7 +1120,7 @@ fn deleteWordForward(self: *Editor) !void {
     if (try self.deleteSelection()) return;
     const line = try self.loadLine(self.row);
     if (self.col >= line.len) return self.deleteForward();
-    const end = wordRight(line, self.col);
+    const end = text_layout.wordRight(line, self.col);
     const line_start = self.rope.lineStart(self.row);
     try self.deleteRange(line_start + self.col, line_start + end);
     self.markModified();
@@ -1393,6 +1554,12 @@ fn loadLine(self: *Editor, row: usize) ![]const u8 {
     return self.line_buffer.items;
 }
 
+/// The cursor's column in characters, as LiteIDE's find status shows it.
+pub fn characterColumn(self: *Editor) !usize {
+    const line = try self.loadLine(self.row);
+    return std.unicode.utf8CountCodepoints(line[0..self.col]) catch self.col;
+}
+
 pub fn cursorColumn(self: *Editor) !usize {
     const line = try self.loadLine(self.row);
     return text_layout.columnOf(line, self.col, self.width_method);
@@ -1445,7 +1612,8 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
                 .line_ending = range.end > content_end and row + 1 < line_count,
             };
         } else null;
-        drawLine(text_win, line.items, self.spans.items, line_selection, self.scroll_column, self.width_method, theme);
+        const marks = try self.findMarks(line.items, arena);
+        drawLine(text_win, line.items, self.spans.items, marks, line_selection, self.scroll_column, self.width_method, theme);
     }
 
     const cursor_visible = self.row >= self.scroll_row and self.row < self.scroll_row + win.height and
@@ -1494,6 +1662,17 @@ fn selectedStyle(style: vaxis.Style, theme: Theme) vaxis.Style {
     return result;
 }
 
+fn markedStyle(style: vaxis.Style, theme: Theme) vaxis.Style {
+    var result = style;
+    const mark = theme.find_match;
+    if (mark.ul_style != .off) {
+        result.ul_style = mark.ul_style;
+        result.ul = mark.ul;
+    }
+    if (mark.bg != .default) result.bg = mark.bg;
+    return result;
+}
+
 /// Draws one line into a one-row window, skipping the first `scroll_column`
 /// columns. Units cut by the left or right edge are drawn as spaces.
 /// `spans` must be sorted and non-overlapping.
@@ -1501,6 +1680,7 @@ fn drawLine(
     win: vaxis.Window,
     line: []const u8,
     spans: []const syntax.Span,
+    marks: []const search.Span,
     line_selection: ?LineSelection,
     scroll_column: usize,
     method: text_layout.WidthMethod,
@@ -1508,6 +1688,7 @@ fn drawLine(
 ) void {
     var column: usize = 0;
     var span_index: usize = 0;
+    var mark_index: usize = 0;
     var units = text_layout.UnitIterator.init(line);
     while (units.next()) |unit| {
         const width = unit.width(line, column, method);
@@ -1519,6 +1700,11 @@ fn drawLine(
         else
             .{};
         var special = theme.special_char;
+        while (mark_index < marks.len and marks[mark_index].end <= unit.start) mark_index += 1;
+        if (mark_index < marks.len and marks[mark_index].start <= unit.start) {
+            style = markedStyle(style, theme);
+            special = markedStyle(special, theme);
+        }
         if (line_selection) |sel| {
             if (unit.start >= sel.start and unit.start < sel.end) {
                 style = selectedStyle(style, theme);
@@ -2141,4 +2327,86 @@ test "replacing a selection by typing, and paste, are one step each" {
     try press(&editor, 'z', .{ .ctrl = true });
     try expectText(&editor, "abc");
     try expectCursor(&editor, 0, 3);
+}
+
+fn testFinder(text: []const u8, options: struct { word: bool = false, case: bool = true, regex: bool = false }) !search.Finder {
+    var diagnostic: @import("Regex.zig").Diagnostic = .{};
+    return search.Finder.init(testing.allocator, .{ .text = text, .match_word = options.word, .match_case = options.case, .regex = options.regex }, &diagnostic);
+}
+
+test "find next and previous select matches and wrap around" {
+    var editor = try editorWithText("foo bar\nbar foo\n");
+    defer editor.deinit();
+    var finder = try testFinder("foo", .{});
+    defer finder.deinit();
+
+    try testing.expectEqual(@as(?Pos, .{ .row = 0, .col = 3 }), try editor.findNext(&finder, false, true));
+    try testing.expectEqual(@as(?Pos, .{ .row = 1, .col = 7 }), try editor.findNext(&finder, false, true));
+    try expectSelection(&editor, 12, 15);
+    // Wraps to the first line.
+    try testing.expectEqual(@as(?Pos, .{ .row = 0, .col = 3 }), try editor.findNext(&finder, false, true));
+    try testing.expectEqual(@as(?Pos, null), try editor.findNext(&finder, true, false));
+    try testing.expectEqual(@as(?Pos, .{ .row = 1, .col = 7 }), try editor.findNext(&finder, true, true));
+    try expectCursor(&editor, 1, 7);
+    try testing.expectEqual(@as(?Pos, .{ .row = 0, .col = 3 }), try editor.findNext(&finder, true, true));
+}
+
+test "find seeds from the selection or the word under the cursor" {
+    var editor = try editorWithText("const foo_bar = a.b;");
+    defer editor.deinit();
+    var seed: std.ArrayList(u8) = .empty;
+    defer seed.deinit(testing.allocator);
+    editor.col = 8;
+    try editor.findSeed(&seed);
+    try testing.expectEqualStrings("foo_bar", seed.items);
+    seed.clearRetainingCapacity();
+    editor.col = 17;
+    try editor.findSeed(&seed);
+    try testing.expectEqualStrings("a", seed.items);
+    seed.clearRetainingCapacity();
+    editor.col = 20;
+    try editor.findSeed(&seed);
+    try testing.expectEqualStrings("", seed.items);
+    seed.clearRetainingCapacity();
+    editor.select(0, 5);
+    try editor.findSeed(&seed);
+    try testing.expectEqualStrings("const", seed.items);
+}
+
+test "replace one replaces the match at the selection and selects the next" {
+    var editor = try editorWithText("a x a x a");
+    defer editor.deinit();
+    var finder = try testFinder("a", .{});
+    defer finder.deinit();
+    _ = try editor.findNext(&finder, false, true);
+    try expectSelection(&editor, 0, 1);
+    const result = try editor.replace(&finder, "bb", true, 1);
+    try testing.expectEqual(1, result.replaced);
+    try expectText(&editor, "bb x a x a");
+    try expectSelection(&editor, 5, 6);
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "a x a x a");
+}
+
+test "replace all wraps around to where it started and is one undo step" {
+    var editor = try editorWithText("ab ab\nab");
+    defer editor.deinit();
+    var finder = try testFinder("(a)(b)", .{ .regex = true });
+    defer finder.deinit();
+    editor.col = 3;
+    const result = try editor.replace(&finder, "\\2\\1", true, null);
+    try testing.expectEqual(3, result.replaced);
+    try expectText(&editor, "ba ba\nba");
+    // Text inserted at the cursor pushes it along, as in QTextCursor.
+    try expectCursor(&editor, 0, 5);
+    try press(&editor, 'z', .{ .ctrl = true });
+    try expectText(&editor, "ab ab\nab");
+
+    var word = try testFinder("ab", .{ .word = true, .case = false });
+    defer word.deinit();
+    var other = try editorWithText("AB abc ab_ ab");
+    defer other.deinit();
+    const r = try other.replace(&word, "x", false, null);
+    try testing.expectEqual(3, r.replaced);
+    try expectText(&other, "x abc x_ x");
 }

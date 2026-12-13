@@ -26,6 +26,11 @@ pub const Theme = struct {
     /// Applied over the syntax style of selected text: its background, or
     /// reverse video.
     selection: Style,
+    /// Applied over matches of the find panel's pattern; LiteIDE outlines
+    /// them.
+    find_match: Style,
+    /// Text fields such as the find panel's inputs.
+    input: Style,
     /// One style per LiteIDE color-scheme entry.
     syntax: SyntaxStyles,
 
@@ -59,6 +64,8 @@ pub const truecolor: Theme = .{
     .message_error = .{ .fg = rgb(0xd9534f), .bold = true },
     .message_command = .{ .fg = rgb(0x4fa3e0), .bold = true },
     .selection = .{ .bg = rgb(0x264f78) },
+    .find_match = .{ .ul = rgb(0xc89a2c), .ul_style = .single },
+    .input = .{ .fg = rgb(0xdcdfe4), .bg = rgb(0x2c313a) },
     // LiteIDE's default scheme assigns the categories below; its colors are
     // for a white background, so these are mid-tones in the same hues.
     // Function, FuncDecl and Symbol are plain text there.
@@ -106,6 +113,8 @@ pub const basic16: Theme = .{
     .message_error = .{ .fg = .{ .index = red }, .bold = true },
     .message_command = .{ .fg = .{ .index = cyan }, .bold = true },
     .selection = .{ .reverse = true },
+    .find_match = .{ .ul_style = .single },
+    .input = .{ .ul_style = .single },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .fg = .{ .index = blue }, .bold = true },
@@ -141,6 +150,8 @@ pub const monochrome: Theme = .{
     .message_error = .{ .bold = true },
     .message_command = .{ .bold = true },
     .selection = .{ .reverse = true },
+    .find_match = .{ .ul_style = .single },
+    .input = .{ .ul_style = .single },
     .syntax = .init(.{
         .normal = .{},
         .keyword = .{ .bold = true },

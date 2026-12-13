@@ -30,6 +30,10 @@ downloaded by `zig build`.
 | F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
 | Ctrl+S | anywhere | save |
 | Ctrl+Q | anywhere | quit (press twice if there are unsaved changes) |
+| Ctrl+F | anywhere | open the find panel with the selection or the word under the cursor |
+| Ctrl+H | anywhere | open the find panel in replace mode (needs a terminal that tells Ctrl+H from Backspace) |
+| F3, Ctrl+G / Shift+F3, Ctrl+Shift+G | anywhere | find next / previous |
+| Escape | anywhere | close the find panel |
 | ↑ ↓ PgUp PgDn Home End | file tree | move the selection |
 | Enter | file tree | open a file, or expand/collapse a folder |
 | → ← | file tree | expand / collapse; ← on a file selects its folder |
@@ -59,6 +63,11 @@ downloaded by `zig build`.
 | ↑ ↓ PgUp PgDn Home End | output | select a line |
 | Enter | output | open the selected error location, or send the input line |
 | typing, Ctrl+D | output | input for a running program; Ctrl+D closes its stdin |
+| Enter | find panel | find next (find field) / replace and select the next match (replace field) |
+| Alt+Enter | find panel | replace all |
+| Tab | find panel | switch between the find and replace fields |
+| Alt+W / Alt+C / Alt+R / Alt+A | find panel | toggle whole word / match case / regular expression / wrap around |
+| Alt+H | find panel | show or hide the replace field |
 
 ## Behavior
 
@@ -98,8 +107,22 @@ downloaded by `zig build`.
   files in read-only directories are overwritten in place instead.
 - **File tree:** shows hidden files; symlinks to folders behave as folders;
   names are escaped before they reach the terminal.
-- **Layout:** as in LiteIDE, the file tree takes the full height on the left
-  and the output panel sits under the editor.
+- **Layout:** as in LiteIDE, the file tree takes the full height on the left;
+  the find panel (while open) and the output panel sit under the editor.
+- **Find and replace:** follows LiteIDE's find panel. The options default to
+  LiteIDE's: whole word, match case and wrap around on, regular expression
+  off; they last for the session (LiteIDE saves them). Matches stay within a
+  line and are underlined while the panel is open. Find Next searches from
+  the end of the selection and Find Previous from its start. Replace replaces
+  the match at the selection and selects the next one. Replace All wraps
+  around to where it started and is undone in one step. Without match case,
+  Unicode case folding is used. With whole word, a match must not have a
+  letter or digit right next to it; the underlining also counts `_` as part
+  of a word, as LiteIDE's does. Regular expressions use PCRE2 syntax as in
+  Qt (`\d`, `\w`, `\b` are ASCII; groups, lookaround, backreferences and
+  `\1`..`\99` in the replacement work). Unlike LiteIDE, a regular
+  expression's empty matches are skipped (in LiteIDE they keep Find Next in
+  place and make Replace All run forever).
 - **Building:** the output is cleared before each command, as in LiteIDE.
   Build and Test refuse to start while a command runs; Build and Run stops it
   first. `zig build` runs in the folder zedit was opened on, without
@@ -125,7 +148,8 @@ downloaded by `zig build`.
 - [x] Undo / redo
 - [x] Selection, copy, cut, paste
 - [x] Syntax highlighting (Zig, C, C++)
-- [ ] Search in file and in project
+- [x] Find and replace in the file
+- [ ] Search in the project (LiteIDE File Search, Ctrl+Shift+F)
 - [ ] ZLS: diagnostics, completion, go to definition, outline
 - [ ] Refresh the file tree; detect files changed on disk
 - [ ] Save As / new file

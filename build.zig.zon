@@ -8,6 +8,12 @@
             .url = "git+https://github.com/rockorager/libvaxis#93a97e1edbfc7c2e21d47c877370c91f45d0d5ef",
             .hash = "vaxis-0.6.0-BWNV_ORSDwAOODKgJqHiN_r6HEwUx2ztUeIGKInJIZpv",
         },
+        // The revision vaxis uses; zedit builds it with extra fields and
+        // hands it to vaxis (external_uucode).
+        .uucode = .{
+            .url = "git+https://github.com/jacobsandlund/uucode#1fb73433bba5d93366c57f23ff2e9d7939746500",
+            .hash = "uucode-0.2.0-ZZjBPm6FVgBcY-79AHV8ckQj86z0JwOyVyj89VeZrEiv",
+        },
     },
     .paths = .{
         "build.zig",

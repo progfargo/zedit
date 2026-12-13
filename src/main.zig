@@ -55,6 +55,7 @@ pub fn main(init: std.process.Init) !void {
     defer loop.stop();
     app.runner.waker = .{ .context = &loop, .wake = wakeLoop };
     app.editor.clipboard = &app.clipboard;
+    app.find.setClipboard(&app.clipboard);
     defer app.shutdown();
 
     try vx.enterAltScreen(tty.writer());
@@ -67,6 +68,8 @@ pub fn main(init: std.process.Init) !void {
     app.theme = Theme.select(vx.caps);
     app.editor.width_method = vx.caps.unicode;
     app.output.width_method = vx.caps.unicode;
+    app.find.find_field.width_method = vx.caps.unicode;
+    app.find.replace_field.width_method = vx.caps.unicode;
 
     var frame_arena: std.heap.ArenaAllocator = .init(gpa);
     defer frame_arena.deinit();
@@ -105,4 +108,8 @@ test {
     _ = @import("syntax.zig");
     _ = @import("Clipboard.zig");
     _ = @import("UndoStack.zig");
+    _ = @import("Regex.zig");
+    _ = @import("search.zig");
+    _ = @import("LineEdit.zig");
+    _ = @import("FindPanel.zig");
 }

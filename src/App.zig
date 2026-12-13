@@ -4,12 +4,14 @@
 //!   ╭ Files ──╮╭ src/main.zig ─────────────╮
 //!   │         ││                           │
 //!   │         │╰───────────────────────────╯
+//!   │         │╭ Find ─────────────────────╮
+//!   │         │╰───────────────────────────╯
 //!   │         │╭ Output ───────────────────╮
 //!   ╰─────────╯╰───────────────────────────╯
 //!    status bar
 //!
-//! As in LiteIDE, the side panel takes the full height and the output panel
-//! sits under the editor.
+//! As in LiteIDE, the side panel takes the full height, and the find panel
+//! (while open) and the output panel sit under the editor.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -18,6 +20,7 @@ const FileTree = @import("FileTree.zig");
 const OutputPanel = @import("OutputPanel.zig");
 const BuildRunner = @import("BuildRunner.zig");
 const Clipboard = @import("Clipboard.zig");
+const FindPanel = @import("FindPanel.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -34,6 +37,7 @@ editor: Editor,
 output: OutputPanel,
 runner: BuildRunner,
 clipboard: Clipboard,
+find: FindPanel,
 
 /// Replaced by main.zig once the terminal's capabilities are known.
 theme: Theme = theme_module.basic16,
@@ -54,16 +58,18 @@ build_output: std.ArrayList(u8) = .empty,
 pub const Focus = enum {
     tree,
     editor,
+    find,
     output,
-
-    fn next(focus: Focus) Focus {
-        return switch (focus) {
-            .tree => .editor,
-            .editor => .output,
-            .output => .tree,
-        };
-    }
 };
+
+fn nextFocus(self: App) Focus {
+    return switch (self.focus) {
+        .tree => .editor,
+        .editor => if (self.find.visible) .find else .output,
+        .find => .output,
+        .output => .tree,
+    };
+}
 
 pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
     var tree = try FileTree.init(allocator, io, root_path);
@@ -79,6 +85,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .output = OutputPanel.init(allocator),
         .runner = BuildRunner.init(allocator, io),
         .clipboard = Clipboard.init(allocator),
+        .find = FindPanel.init(allocator),
     };
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
     return app;
@@ -90,6 +97,7 @@ pub fn deinit(self: *App) void {
     self.editor.deinit();
     self.output.deinit();
     self.clipboard.deinit();
+    self.find.deinit();
     self.build_output.deinit(self.allocator);
     self.* = undefined;
 }
@@ -108,8 +116,14 @@ pub fn handleKey(self: *App, key: Key) void {
 }
 
 pub fn handlePaste(self: *App, text: []const u8) void {
-    if (self.focus != .editor) return;
     self.quit_confirmation_pending = false;
+    if (self.focus == .find) {
+        self.find.paste(text) catch |err| {
+            self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+        };
+        return;
+    }
+    if (self.focus != .editor) return;
     self.editor.paste(text) catch |err| {
         self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
     };
@@ -129,9 +143,17 @@ fn dispatchKey(self: *App, key: Key) !void {
     if (key.matches(Key.f4, .{})) return self.jumpToProblem(true);
     if (key.matches(Key.f4, .{ .shift = true })) return self.jumpToProblem(false);
     if (key.matches(Key.f6, .{})) {
-        self.focus = self.focus.next();
+        self.focus = self.nextFocus();
         return;
     }
+    // LiteIDE litefind: Find Ctrl+F, Find Next F3 (GNOME: Ctrl+G), Find
+    // Previous Shift+F3 (GNOME: Ctrl+Shift+G), Replace Ctrl+H (GNOME and
+    // Windows; legacy terminals send it as Backspace), Escape closes.
+    if (key.matches('f', .{ .ctrl = true })) return self.showFind(false);
+    if (key.matches('h', .{ .ctrl = true })) return self.showFind(true);
+    if (key.matches(Key.f3, .{}) or key.matches('g', .{ .ctrl = true })) return self.findNext(false);
+    if (key.matches(Key.f3, .{ .shift = true }) or key.matches('g', .{ .ctrl = true, .shift = true })) return self.findNext(true);
+    if (key.matches(Key.escape, .{}) and self.find.visible) return self.hideFind();
 
     switch (self.focus) {
         .tree => switch (try self.tree.handleKey(self.io, key)) {
@@ -139,6 +161,13 @@ fn dispatchKey(self: *App, key: Key) !void {
             .open_file => |path| try self.openFile(path),
         },
         .editor => try self.editor.handleKey(key),
+        .find => switch (try self.find.handleKey(key)) {
+            .none => {},
+            .find_next => try self.findNext(false),
+            .replace => try self.replace(false),
+            .replace_all => try self.replace(true),
+            .close => self.hideFind(),
+        },
         .output => switch (try self.output.handleKey(key)) {
             .none => {},
             .jump => |location| try self.jumpTo(location),
@@ -148,6 +177,60 @@ fn dispatchKey(self: *App, key: Key) !void {
                 self.output.setInputEnabled(false);
             },
         },
+    }
+}
+
+/// LiteFindPlugin::find and ::replace.
+fn showFind(self: *App, replace_mode: bool) !void {
+    if (replace_mode) {
+        self.find.setReplaceMode(true);
+    } else if (!self.find.visible) {
+        self.find.setReplaceMode(false);
+    }
+    var seed: std.ArrayList(u8) = .empty;
+    defer seed.deinit(self.allocator);
+    try self.editor.findSeed(&seed);
+    try self.find.show(seed.items);
+    self.focus = .find;
+}
+
+fn hideFind(self: *App) void {
+    self.find.hide();
+    if (self.focus == .find) self.focus = .editor;
+}
+
+/// FindEditor::findNext / findPrev. The find field keeps the focus if it
+/// had it; otherwise the editor gets it.
+fn findNext(self: *App, backward: bool) !void {
+    if (!self.find.hasPattern()) return;
+    const keep_focus = self.focus == .find and self.find.field == .find;
+    const found = if (self.find.finder) |*finder| try self.editor.findNext(finder, backward, self.find.wrap_around) else null;
+    if (found != null) {
+        try self.find.setStatus(.normal, "Ln:{d} Col:{d}", .{ self.editor.row + 1, try self.editor.characterColumn() + 1 });
+    } else {
+        try self.find.setStatus(.failure, "Not found", .{});
+    }
+    if (!keep_focus) self.focus = .editor;
+}
+
+/// FindEditor::replace / replaceAll. The replace field keeps the focus if
+/// it had it; otherwise the editor gets it.
+fn replace(self: *App, all: bool) !void {
+    if (!self.find.hasPattern()) return;
+    const keep_focus = self.focus == .find and self.find.field == .replace;
+    defer if (!keep_focus) {
+        self.focus = .editor;
+    };
+    const finder = if (self.find.finder) |*f| f else {
+        if (all) try self.find.setStatus(.normal, "Replace:0", .{});
+        return;
+    };
+    const result = try self.editor.replace(finder, self.find.replaceText(), self.find.wrap_around, if (all) null else 1);
+    if (all) return self.find.setStatus(.normal, "Replace:{d}", .{result.replaced});
+    switch (result.next) {
+        .none => {},
+        .found => try self.find.setStatus(.normal, "Ln:{d} Col:{d}", .{ self.editor.row + 1, try self.editor.characterColumn() + 1 }),
+        .not_found => try self.find.setStatus(.failure, "Not found", .{}),
     }
 }
 
@@ -331,7 +414,8 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     const status_height: u16 = 1;
     const content_height: u16 = win.height -| status_height;
     const output_height: u16 = @min(12, content_height / 3);
-    const editor_height: u16 = content_height -| output_height;
+    const find_height: u16 = if (self.find.visible) self.find.height() + 2 else 0;
+    const editor_height: u16 = content_height -| output_height -| find_height;
     const tree_width: u16 = @min(32, win.width / 4);
     const editor_width: u16 = win.width -| tree_width;
 
@@ -343,13 +427,20 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
         if (self.editor.modified) " [+]" else "",
     });
     const editor_win = self.panel(win, tree_width, 0, editor_width, editor_height, try text_layout.sanitize(arena, editor_title), .editor);
+    self.editor.find_marks = if (!self.find.visible) null else if (self.find.finder) |*finder| finder else null;
     try self.editor.draw(editor_win, arena, self.theme, self.focus == .editor);
+
+    if (self.find.visible) {
+        const find_title = if (self.find.replace_mode) " Find and Replace " else " Find ";
+        const find_win = self.panel(win, tree_width, editor_height, editor_width, find_height, find_title, .find);
+        self.find.draw(find_win, self.theme, self.focus == .find);
+    }
 
     const output_title = if (self.runner.running)
         try std.fmt.allocPrint(arena, " Output: {s} (running, F8 stops) ", .{commandLine(self.build_command)})
     else
         " Output ";
-    const output_win = self.panel(win, tree_width, editor_height, editor_width, output_height, output_title, .output);
+    const output_win = self.panel(win, tree_width, editor_height + find_height, editor_width, output_height, output_title, .output);
     self.output.draw(output_win, self.theme, self.focus == .output);
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
@@ -384,8 +475,8 @@ fn drawStatusBar(self: *App, win: vaxis.Window, arena: Allocator) !void {
 
     // Longest hint list that fits.
     const hint_options = [_][]const u8{
-        "^B/F7 build  ^R build+run  ^T test  F8 stop  F4 next error  F6 panel  ^S save  ^Q quit ",
-        "^B build  ^R build+run  ^T test  F8 stop  F6 panel  ^S save  ^Q quit ",
+        "^B/F7 build  ^R build+run  ^T test  F8 stop  F4 next error  ^F find  F6 panel  ^S save  ^Q quit ",
+        "^B build  ^R build+run  ^T test  F8 stop  ^F find  F6 panel  ^S save  ^Q quit ",
         "^B/^R/^T build/run/test  F6 panel  ^Q quit ",
     };
     for (hint_options) |hints| {

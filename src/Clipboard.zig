@@ -27,3 +27,9 @@ pub fn setFromRope(self: *Clipboard, rope: Rope, start: usize, end: usize) Alloc
     try rope.appendRange(self.allocator, start, end, &self.text);
     self.system_pending = true;
 }
+
+pub fn setText(self: *Clipboard, text: []const u8) Allocator.Error!void {
+    self.text.clearRetainingCapacity();
+    try self.text.appendSlice(self.allocator, text);
+    self.system_pending = true;
+}

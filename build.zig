@@ -4,10 +4,26 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // One Unicode table for vaxis and zedit: the fields vaxis needs plus
+    // case folding for search.
+    const uucode_dep = b.dependency("uucode", .{
+        .target = target,
+        .optimize = optimize,
+        .fields = @as([]const []const u8, &.{
+            "east_asian_width",
+            "grapheme_break",
+            "general_category",
+            "is_emoji_presentation",
+            "case_folding_simple",
+        }),
+    });
+    const uucode = uucode_dep.module("uucode");
     const vaxis_dep = b.dependency("vaxis", .{
         .target = target,
         .optimize = optimize,
+        .external_uucode = true,
     });
+    vaxis_dep.module("vaxis").addImport("uucode", uucode);
 
     const os = target.result.os.tag;
     const root_module = b.createModule(.{
@@ -19,6 +35,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = if (os != .linux and os != .windows and os != .wasi) true else null,
         .imports = &.{
             .{ .name = "vaxis", .module = vaxis_dep.module("vaxis") },
+            .{ .name = "uucode", .module = uucode },
         },
     });
 

@@ -161,6 +161,41 @@ pub fn widthAt(line: []const u8, index: usize, method: WidthMethod) usize {
     return 1;
 }
 
+/// Qt's word boundaries (QTextLayout::nextCursorPosition with SkipWords): a
+/// run of word characters or of separators, then any whitespace, within one
+/// line.
+pub fn wordRight(line: []const u8, col: usize) usize {
+    var i = col;
+    if (i < line.len and isWordSeparator(line[i])) {
+        while (i < line.len and isWordSeparator(line[i])) i += 1;
+    } else {
+        while (i < line.len and !isBlank(line[i]) and !isWordSeparator(line[i])) i += 1;
+    }
+    while (i < line.len and isBlank(line[i])) i += 1;
+    return i;
+}
+
+/// QTextLayout::previousCursorPosition with SkipWords.
+pub fn wordLeft(line: []const u8, col: usize) usize {
+    var i = col;
+    while (i > 0 and isBlank(line[i - 1])) i -= 1;
+    if (i > 0 and isWordSeparator(line[i - 1])) {
+        while (i > 0 and isWordSeparator(line[i - 1])) i -= 1;
+    } else {
+        while (i > 0 and !isBlank(line[i - 1]) and !isWordSeparator(line[i - 1])) i -= 1;
+    }
+    return i;
+}
+
+/// QTextEngine::atWordSeparator.
+pub fn isWordSeparator(c: u8) bool {
+    return std.mem.indexOfScalar(u8, ".,?!@#$:;-<>[](){}=/+%&^*'\"`~|\\", c) != null;
+}
+
+pub fn isBlank(c: u8) bool {
+    return c == ' ' or c == '\t';
+}
+
 pub fn leadingWhitespace(line: []const u8) []const u8 {
     var i: usize = 0;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
