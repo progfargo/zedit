@@ -40,6 +40,7 @@ const ContextMenu = @import("ContextMenu.zig");
 const InputDialog = @import("InputDialog.zig");
 const FileOps = @import("FileOps.zig");
 const mouse = @import("mouse.zig");
+const wrap = @import("wrap.zig");
 const syntax = @import("syntax.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
@@ -3229,8 +3230,12 @@ fn drawSignatureTip(self: *App, area: vaxis.Window, arena: Allocator) !void {
         widest = @max(widest, text_layout.columnOf(clean, clean.len, self.editor_width_method));
     }
     const width: u16 = @intCast(@min(widest + 2, area.width));
-    const height: u16 = @intCast(@min(lines.items.len + 2, area.height));
-    if (width < 3 or height < 3) return;
+    if (width < 3) return;
+    // Lines wider than the screen wrap.
+    var rows: usize = 0;
+    for (lines.items) |line| rows += wrap.textRows(area, line, width - 2);
+    const height: u16 = @intCast(@min(rows + 2, area.height));
+    if (height < 3) return;
     const x: i17 = cell.x - area.x_off;
     const below: i17 = cell.y + 1 - area.y_off;
     const y: i17 = if (below + height <= area.height) below else @max(0, cell.y - area.y_off - height);
@@ -3243,9 +3248,12 @@ fn drawSignatureTip(self: *App, area: vaxis.Window, arena: Allocator) !void {
         .border = .{ .where = .all, .style = self.theme.border },
     });
     box.fill(.{ .style = self.theme.menu });
-    for (lines.items, 0..) |line, i| {
-        if (i >= box.height) break;
-        _ = box.printSegment(.{ .text = line, .style = self.theme.menu }, .{ .row_offset = @intCast(i), .wrap = .none });
+    var row: u16 = 0;
+    for (lines.items) |line| {
+        if (row >= box.height) break;
+        const line_rows = wrap.textRows(area, line, box.width);
+        _ = wrap.printText(box.child(.{ .y_off = row, .height = @min(line_rows, box.height - row) }), line, self.theme.menu);
+        row += line_rows;
     }
 }
 
@@ -3801,14 +3809,34 @@ fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) 
             buttons = "[O]K";
         },
     }
+    // The buttons, "[X]label" separated by three spaces; each answers as
+    // its key does.
+    var labels: std.ArrayList([]const u8) = .empty;
+    var button_widths: std.ArrayList(u16) = .empty;
+    var it = std.mem.splitSequence(u8, buttons, "   ");
+    while (it.next()) |label| {
+        try labels.append(arena, label);
+        try button_widths.append(arena, @intCast(label.len));
+    }
     var text_width: usize = buttons.len;
     for (lines[0..line_count]) |*line| {
         line.* = try text_layout.sanitize(arena, line.*);
-        text_width = @max(text_width, line.len);
+        text_width = @max(text_width, text_layout.columnOf(line.*, line.len, self.editor_width_method));
     }
-    const height: u16 = @intCast(line_count + 3);
+    // As wide as the text, up to the screen's width; longer lines wrap
+    // and the buttons go on as many rows as they need.
     const width: u16 = @intCast(@min(@as(usize, area.width), text_width + 4));
-    if (width < 10 or area.height < height) return;
+    if (width < 10 or area.height < 5) return;
+    const inner: u16 = width - 4;
+    var text_rows: u16 = 0;
+    const line_rows = try arena.alloc(u16, line_count);
+    for (lines[0..line_count], line_rows) |line, *rows| {
+        rows.* = wrap.textRows(area, line, inner);
+        text_rows += rows.*;
+    }
+    const places = try arena.alloc(wrap.Place, labels.items.len);
+    const button_rows = wrap.placeButtons(places, button_widths.items, inner, 3, false);
+    const height: u16 = @min(area.height, text_rows + button_rows + 2);
     const box = area.child(.{
         .x_off = (area.width - width) / 2,
         .y_off = (area.height - height) / 2,
@@ -3821,25 +3849,27 @@ fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) 
         const top = area.child(.{ .x_off = (area.width - width) / 2 + 2, .y_off = (area.height - height) / 2, .width = width -| 4, .height = 1 });
         _ = top.printSegment(.{ .text = try std.fmt.allocPrint(arena, " {s} ", .{title}), .style = self.theme.border_focused }, .{ .wrap = .none });
     }
-    for (lines[0..line_count], 0..) |line, i| {
-        _ = box.printSegment(.{ .text = line }, .{ .row_offset = @intCast(i), .col_offset = 1, .wrap = .none });
+    // The buttons stay at the bottom when the text does not fit.
+    const buttons_y = box.height -| button_rows;
+    var row: u16 = 0;
+    for (lines[0..line_count], line_rows) |line, rows| {
+        if (row >= buttons_y) break;
+        _ = wrap.printText(box.child(.{ .x_off = 1, .y_off = row, .width = inner, .height = @min(rows, buttons_y - row) }), line, .{});
+        row += rows;
     }
-    _ = box.printSegment(.{ .text = buttons, .style = .{ .bold = true } }, .{ .row_offset = @intCast(line_count), .col_offset = 1, .wrap = .none });
-    // Each "[X]..." button answers as its key does.
     self.prompt_hits.clear();
-    var rest_start: usize = 0;
-    while (rest_start < buttons.len) {
-        const end = std.mem.indexOfPos(u8, buttons, rest_start, "   ") orelse buttons.len;
-        const label = buttons[rest_start..end];
+    for (labels.items, places) |label, place| {
+        const y = buttons_y + place.row;
+        if (y >= box.height) break;
+        _ = box.printSegment(.{ .text = label, .style = .{ .bold = true } }, .{ .row_offset = y, .col_offset = 1 + place.col, .wrap = .none });
         if (std.mem.indexOfScalar(u8, label, '[')) |open| if (open + 1 < label.len) {
             self.prompt_hits.add(.{
-                .x = box.x_off + 1 + @as(i32, @intCast(rest_start)),
-                .y = box.y_off + @as(i32, @intCast(line_count)),
+                .x = box.x_off + 1 + @as(i32, place.col),
+                .y = box.y_off + @as(i32, y),
                 .width = @intCast(label.len),
                 .height = 1,
             }, std.ascii.toLower(label[open + 1]));
         };
-        rest_start = end + 3;
     }
 }
 

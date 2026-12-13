@@ -46,7 +46,8 @@ Keyboard.
 | Alt+F, E, I, V, T, B, H | anywhere | open the File, Edit, Find, View, Tools, Build or Help menu (a panel's own Alt keys come first) |
 | ← → | menu bar | previous / next menu |
 | ↑ ↓ Home End, a letter | menu | choose an item; a letter selects the next item starting with it |
-| Enter, → / Escape, ← | menu | run the item or open its submenu / go back one level |
+| Enter, → / ← | menu | run the item or open its submenu / close the submenu |
+| Escape | menu | close the submenu, or leave the menus |
 | Tab / Shift+Tab | Options | move between the pages, the options and the buttons |
 | ↑ ↓ PgUp PgDn Home End | Options | choose a page, an option or a command |
 | Space, Enter / Enter | Options | toggle a check box / edit a number or a command's keys (Enter keeps, Escape drops) |
@@ -411,7 +412,8 @@ Keyboard.
   projects, printing, folding, case conversion, tab conversion, the Edit >
   Settings submenu, Quick Open's other modes, references, rename,
   formatting or imports. Close Folder is also in the File menu. A letter selects items by
-  their first letter instead of an underlined one.
+  their first letter instead of an underlined one. Escape in a menu
+  leaves the menu bar instead of keeping its title selected.
 - **Folders:** zedit starts empty instead of restoring the last session's
   folders and files.
 - **Untitled files:** zedit starts with an empty untitled tab, which the first

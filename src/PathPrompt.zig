@@ -18,6 +18,7 @@ const vaxis = @import("vaxis");
 const LineEdit = @import("LineEdit.zig");
 const Clipboard = @import("Clipboard.zig");
 const Theme = @import("theme.zig").Theme;
+const wrap = @import("wrap.zig");
 const mouse = @import("mouse.zig");
 const text_layout = @import("text_layout.zig");
 const Allocator = std.mem.Allocator;
@@ -271,7 +272,13 @@ pub fn handleKey(self: *PathPrompt, key: Key) !Action {
 pub fn draw(self: *PathPrompt, area: vaxis.Window, theme: Theme, arena: Allocator) !void {
     const width: u16 = @min(area.width, @max(@as(u16, 40), @min(area.width -| 4, 72)));
     const shown: u16 = @intCast(@min(self.entries.items.len, list_rows));
-    const height: u16 = @min(area.height, 4 + shown);
+    // The message or hint under the field wraps.
+    const message, const message_style = if (self.message.items.len > 0)
+        .{ self.message.items, theme.message_error }
+    else
+        .{ "Up/Down choose, Enter opens a folder or accepts, Escape cancels", theme.line_number };
+    const message_rows = wrap.textRows(area, message, width -| 2);
+    const height: u16 = @min(area.height, 3 + message_rows + shown);
     if (width < 8 or height < 4) return;
     const y: u16 = (area.height - height) / 2;
     const box = area.child(.{
@@ -285,14 +292,9 @@ pub fn draw(self: *PathPrompt, area: vaxis.Window, theme: Theme, arena: Allocato
     const top = area.child(.{ .x_off = @intCast((area.width - width) / 2 + 2), .y_off = y, .width = width -| 4, .height = 1 });
     _ = top.printSegment(.{ .text = self.title, .style = theme.border_focused }, .{ .wrap = .none });
     self.input.draw(box.child(.{ .height = 1 }), theme, true);
-    const row = box.child(.{ .y_off = 1, .height = 1 });
-    if (self.message.items.len > 0) {
-        _ = row.printSegment(.{ .text = self.message.items, .style = theme.message_error }, .{ .wrap = .none });
-    } else {
-        _ = row.printSegment(.{ .text = "Up/Down choose, Enter opens a folder or accepts, Escape cancels", .style = theme.line_number }, .{ .wrap = .none });
-    }
+    _ = wrap.printText(box.child(.{ .y_off = 1, .height = message_rows }), message, message_style);
 
-    const list = box.child(.{ .y_off = 2, .height = box.height -| 2 });
+    const list = box.child(.{ .y_off = 1 + message_rows, .height = box.height -| (1 + message_rows) });
     self.list_rect = .of(list);
     const rows: usize = list.height;
     if (rows == 0) return;

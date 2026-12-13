@@ -12,6 +12,7 @@ const vaxis = @import("vaxis");
 const LineEdit = @import("LineEdit.zig");
 const Clipboard = @import("Clipboard.zig");
 const Theme = @import("theme.zig").Theme;
+const wrap = @import("wrap.zig");
 const text_layout = @import("text_layout.zig");
 const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
@@ -174,9 +175,22 @@ pub fn handleMouse(self: *InputDialog, e: mouse.Event, dragging: bool) Action {
 pub fn draw(self: *InputDialog, area: vaxis.Window, theme: Theme, arena: Allocator) !void {
     self.hits.clear();
     const width: u16 = @min(area.width, @max(@as(u16, 40), @min(area.width -| 4, 70)));
-    const rows: u16 = if (self.directory.items.len > 0) 4 else 3;
-    const height: u16 = rows + 2;
-    if (width < 20 or area.height < height) return;
+    if (width < 20) return;
+    const label_width: u16 = 12;
+    // A long directory wraps under itself; the buttons take as many rows
+    // as they need.
+    const directory = try text_layout.sanitize(arena, self.directory.items);
+    const directory_rows: u16 = if (directory.len > 0) wrap.textRows(area, directory, width -| (label_width + 4)) else 0;
+    const labels = try arena.alloc([]const u8, self.buttons.len);
+    const button_widths = try arena.alloc(u16, self.buttons.len);
+    for (self.buttons, labels, button_widths) |label, *text, *button_width| {
+        text.* = try std.fmt.allocPrint(arena, "[ {s} ]", .{label});
+        button_width.* = @intCast(text.len);
+    }
+    const places = try arena.alloc(wrap.Place, self.buttons.len);
+    const button_rows = wrap.placeButtons(places, button_widths, width -| 4, 1, true);
+    const height: u16 = directory_rows + 2 + button_rows + 2;
+    if (area.height < height) return;
     const x: u16 = (area.width - width) / 2;
     const y: u16 = (area.height - height) / 2;
     const box = area.child(.{
@@ -191,13 +205,12 @@ pub fn draw(self: *InputDialog, area: vaxis.Window, theme: Theme, arena: Allocat
     const title_row = area.child(.{ .x_off = x + 2, .y_off = y, .width = width -| 4, .height = 1 });
     _ = title_row.printSegment(.{ .text = try std.fmt.allocPrint(arena, " {s} ", .{self.title}), .style = theme.border_focused }, .{ .wrap = .none });
 
-    const label_width: u16 = 12;
     var row: u16 = 0;
-    if (self.directory.items.len > 0) {
-        const line = box.child(.{ .y_off = row, .height = 1 });
-        _ = line.printSegment(.{ .text = "Directory:" }, .{ .col_offset = 1, .wrap = .none });
-        _ = line.printSegment(.{ .text = try text_layout.sanitize(arena, self.directory.items), .style = theme.line_number }, .{ .col_offset = label_width + 1, .wrap = .none });
-        row += 1;
+    if (directory_rows > 0) {
+        _ = box.printSegment(.{ .text = "Directory:" }, .{ .row_offset = row, .col_offset = 1, .wrap = .none });
+        const text = box.child(.{ .x_off = label_width + 1, .y_off = row, .width = box.width -| (label_width + 2), .height = directory_rows });
+        _ = wrap.printText(text, directory, theme.line_number);
+        row += directory_rows;
     }
     const field_row = box.child(.{ .y_off = row, .height = 1 });
     _ = field_row.printSegment(.{ .text = self.field_label }, .{ .col_offset = 1, .wrap = .none });
@@ -205,17 +218,12 @@ pub fn draw(self: *InputDialog, area: vaxis.Window, theme: Theme, arena: Allocat
     row += 2;
 
     // The buttons on the right, as in a QDialogButtonBox.
-    const button_row = box.child(.{ .y_off = row, .height = 1 });
-    var total: u16 = 0;
-    for (self.buttons) |label| total += @intCast(label.len + 5);
-    var col: u16 = button_row.width -| total;
-    for (self.buttons, 0..) |label, i| {
-        const text = try std.fmt.allocPrint(arena, "[ {s} ]", .{label});
+    const buttons = box.child(.{ .x_off = 1, .y_off = row, .width = box.width -| 2, .height = button_rows });
+    for (labels, places, 0..) |text, place, i| {
         const focused = self.button == i;
         const style: vaxis.Style = if (focused) theme.selected else .{ .bold = i == 0 };
-        const res = button_row.printSegment(.{ .text = text, .style = style }, .{ .col_offset = col, .wrap = .none });
-        self.hits.add(.{ .x = button_row.x_off + col, .y = button_row.y_off, .width = @intCast(text.len), .height = 1 }, .{ .button = i });
-        col = res.col + 1;
+        _ = buttons.printSegment(.{ .text = text, .style = style }, .{ .row_offset = place.row, .col_offset = place.col, .wrap = .none });
+        self.hits.add(.{ .x = buttons.x_off + place.col, .y = buttons.y_off + place.row, .width = @intCast(text.len), .height = 1 }, .{ .button = i });
     }
 }
 

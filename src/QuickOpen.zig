@@ -37,6 +37,7 @@ const search = @import("search.zig");
 const LspClient = @import("LspClient.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
+const wrap = @import("wrap.zig");
 const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
@@ -733,7 +734,7 @@ fn drawSymbols(self: *QuickOpen, list: vaxis.Window, theme: Theme, arena: Alloca
         .ready => null,
     };
     if (hint) |text| {
-        _ = list.printSegment(.{ .text = text, .style = theme.line_number }, .{ .wrap = .none });
+        _ = wrap.printText(list, text, theme.line_number);
         return;
     }
     const height: usize = list.height;
@@ -766,7 +767,7 @@ fn drawSymbols(self: *QuickOpen, list: vaxis.Window, theme: Theme, arena: Alloca
 
 fn drawFiles(self: *QuickOpen, list: vaxis.Window, theme: Theme, arena: Allocator) !void {
     if (self.input.value().len == 0 and self.rows.items.len == 0) {
-        _ = list.printSegment(.{ .text = "Type part of a file's path, or ':' and a line number", .style = theme.line_number }, .{ .wrap = .none });
+        _ = wrap.printText(list, "Type part of a file's path, or ':' and a line number", theme.line_number);
         return;
     }
     const height: usize = list.height;

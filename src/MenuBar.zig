@@ -328,7 +328,9 @@ fn menuKey(self: *MenuBar, key: Key) Result {
     } else if (key.matchesAny(&.{ Key.enter, Key.kp_enter, Key.space }, .{})) {
         return self.enter(entries[self.item]);
     } else if (key.matches(Key.escape, .{})) {
-        self.state = .bar;
+        // Closing the last open menu leaves the menu bar too.
+        self.close();
+        return .close;
     } else if (letterOf(key)) |letter| {
         if (self.byLetter(entries, self.item, letter)) |index| self.item = index;
     }
@@ -580,9 +582,8 @@ test "Escape goes back one level" {
     _ = press(&bar, Key.escape, .{});
     try testing.expectEqual(null, bar.submenu_item);
     try testing.expectEqual(State.open, bar.state);
-    _ = press(&bar, Key.escape, .{});
-    try testing.expectEqual(State.bar, bar.state);
     try testing.expectEqual(Result.close, press(&bar, Key.escape, .{}));
+    try testing.expect(!bar.active());
     try testing.expectEqual(State.closed, bar.state);
 }
 

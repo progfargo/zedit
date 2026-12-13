@@ -14,6 +14,7 @@ const Clipboard = @import("Clipboard.zig");
 const BuildRunner = @import("BuildRunner.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = @import("theme.zig").Theme;
+const wrap = @import("wrap.zig");
 const mouse = @import("mouse.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
@@ -290,8 +291,14 @@ pub fn draw(self: *BuildMenu, area: vaxis.Window, theme: Theme, arena: Allocator
         .loading => 1,
         .failed => list_rows,
     };
-    const inner_rows: u16 = rows + 4;
     const width: u16 = @min(area.width, @max(@as(u16, 40), @min(area.width -| 4, 90)));
+    const hint = switch (self.focus) {
+        .list => "Enter runs the step  Tab arguments  Escape closes",
+        .build_args, .run_args => "Enter keeps the arguments  Tab next  Escape restores them",
+    };
+    // The hint wraps under the fields.
+    const hint_rows = wrap.textRows(area, hint, width -| 2);
+    const inner_rows: u16 = rows + 3 + hint_rows;
     const height: u16 = inner_rows + 2;
     if (width < 20 or area.height < height) return;
     const x: u16 = (area.width - width) / 2;
@@ -310,10 +317,10 @@ pub fn draw(self: *BuildMenu, area: vaxis.Window, theme: Theme, arena: Allocator
     const list = box.child(.{ .height = rows });
     self.list_rect = .of(list);
     switch (self.state) {
-        .loading => _ = list.printSegment(.{ .text = "Listing the build steps (zig build -l)...", .style = theme.line_number }, .{ .wrap = .none }),
+        .loading => _ = wrap.printText(list, "Listing the build steps (zig build -l)...", theme.line_number),
         .failed => try drawListing(list, self.listing.items, theme, arena),
         .loaded => if (self.steps.items.len == 0) {
-            _ = list.printSegment(.{ .text = "The build has no steps.", .style = theme.line_number }, .{ .wrap = .none });
+            _ = wrap.printText(list, "The build has no steps.", theme.line_number);
         } else {
             var name_width: usize = 0;
             for (self.steps.items) |step| name_width = @max(name_width, step.name.len + if (step.default) " (default)".len else 0);
@@ -350,12 +357,7 @@ pub fn draw(self: *BuildMenu, area: vaxis.Window, theme: Theme, arena: Allocator
         _ = row.printSegment(.{ .text = field[0], .style = if (focused) .{ .bold = true } else .{} }, .{ .wrap = .none });
         field[1].draw(row.child(.{ .x_off = label_width, .width = row.width -| label_width }), theme, focused);
     }
-    const hint = switch (self.focus) {
-        .list => "Enter runs the step  Tab arguments  Escape closes",
-        .build_args, .run_args => "Enter keeps the arguments  Tab next  Escape restores them",
-    };
-    const hint_row = box.child(.{ .y_off = rows + 3, .height = 1 });
-    _ = hint_row.printSegment(.{ .text = hint, .style = theme.line_number }, .{ .wrap = .none });
+    _ = wrap.printText(box.child(.{ .y_off = rows + 3, .height = hint_rows }), hint, theme.line_number);
 }
 
 /// The last lines of a failed listing that fit.

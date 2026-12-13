@@ -17,6 +17,7 @@ const Settings = @import("Settings.zig");
 const Clipboard = @import("Clipboard.zig");
 const text_layout = @import("text_layout.zig");
 const mouse = @import("mouse.zig");
+const wrap = @import("wrap.zig");
 const Key = vaxis.Key;
 const Allocator = std.mem.Allocator;
 
@@ -117,6 +118,10 @@ follow_row: bool = true,
 /// Where the parts were drawn last, and what the left button went down on.
 pages_rect: mouse.Rect = .{},
 rows_rect: mouse.Rect = .{},
+/// The screen lines each row of the page took in the last drawing; rows
+/// wrap to the dialog's width. Empty on the Keyboard page, whose rows are
+/// one line each.
+row_lines: std.ArrayList(u16) = .empty,
 button_hits: mouse.Hits(Button, 8) = .{},
 pressed: ?Pressed = null,
 
@@ -129,7 +134,39 @@ pub fn init(allocator: Allocator) OptionsDialog {
 pub fn deinit(self: *OptionsDialog) void {
     self.input.deinit();
     self.message.deinit(self.allocator);
+    self.row_lines.deinit(self.allocator);
     self.freeSchemes();
+}
+
+/// The screen lines row `index` takes.
+fn linesOf(self: OptionsDialog, index: usize) usize {
+    if (self.page == .keyboard or index >= self.row_lines.items.len) return 1;
+    return self.row_lines.items[index];
+}
+
+/// The largest first row that still fills `height` lines.
+fn maxTop(self: *OptionsDialog, height: usize) usize {
+    const count = self.rowCount();
+    var top = count;
+    var used: usize = 0;
+    while (top > 0) {
+        used += self.linesOf(top - 1);
+        if (used > height) break;
+        top -= 1;
+    }
+    return top;
+}
+
+/// Scrolls so that the whole of the current row is shown in `height`
+/// lines, or its start when it is taller.
+fn showRow(self: *OptionsDialog, height: usize) void {
+    if (self.row < self.top) self.top = self.row;
+    while (self.top < self.row) {
+        var used: usize = 0;
+        for (self.top..self.row + 1) |i| used += self.linesOf(i);
+        if (used <= height) break;
+        self.top += 1;
+    }
 }
 
 fn freeSchemes(self: *OptionsDialog) void {
@@ -331,7 +368,7 @@ pub fn handleMouse(self: *OptionsDialog, e: mouse.Event) !Result {
         if (!e.in(self.rows_rect)) return .none;
         const lines = e.wheelLines();
         const target = @as(isize, @intCast(self.top)) + lines;
-        self.top = @min(self.rowCount() -| self.rows_rect.height, @as(usize, @intCast(@max(0, target))));
+        self.top = @min(self.maxTop(self.rows_rect.height), @as(usize, @intCast(@max(0, target))));
         self.follow_row = false;
         return .none;
     }
@@ -397,8 +434,15 @@ pub fn handleMouse(self: *OptionsDialog, e: mouse.Event) !Result {
 /// The selectable row under the event.
 fn rowAt(self: *OptionsDialog, e: mouse.Event) ?usize {
     if (!e.in(self.rows_rect)) return null;
-    const index = self.top + @as(usize, @intCast(e.y(self.rows_rect)));
-    return if (self.selectable(index)) index else null;
+    const y: usize = @intCast(e.y(self.rows_rect));
+    var index = self.top;
+    var line: usize = 0;
+    const count = self.rowCount();
+    while (index < count) : (index += 1) {
+        line += self.linesOf(index);
+        if (y < line) return if (self.selectable(index)) index else null;
+    }
+    return null;
 }
 
 fn switchPage(self: *OptionsDialog, page: Page) void {
@@ -567,18 +611,23 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
         if (selected and self.region == .pages) row.fill(.{ .style = style });
         _ = row.printSegment(.{ .text = page.title(), .style = style }, .{ .col_offset = 1, .wrap = .none });
     }
+    // The message or hint above the buttons, wrapped to the dialog.
+    const message_text, const message_style = if (self.message.items.len > 0)
+        .{ self.message.items, if (self.message_is_error) theme.message_error else theme.message_warning }
+    else
+        .{ if (self.editing)
+            "Enter keeps the text, Escape drops it"
+        else
+            "Tab moves between the lists and buttons; Space/Enter changes; Escape cancels", theme.line_number };
+    const message_height: u16 = @min(wrap.textRows(box, message_text, box.width -| 2), box.height / 3);
     var sep_row: u16 = 0;
-    while (sep_row < box.height -| 2) : (sep_row += 1) {
+    while (sep_row < box.height -| (1 + message_height)) : (sep_row += 1) {
         box.writeCell(list_width, sep_row, .{ .char = .{ .grapheme = "│", .width = 1 }, .style = theme.border });
     }
 
-    const content = box.child(.{ .x_off = list_width + 2, .y_off = 0, .width = box.width -| (list_width + 2), .height = box.height -| 3 });
+    const content = box.child(.{ .x_off = list_width + 2, .y_off = 0, .width = box.width -| (list_width + 2), .height = box.height -| (2 + message_height) });
     self.page_height = @max(1, content.height);
     self.rows_rect = .of(content);
-    if (self.follow_row) {
-        if (self.row < self.top) self.top = self.row;
-        if (self.row >= self.top + content.height) self.top = self.row + 1 - content.height;
-    }
     if (self.page == .keyboard) {
         try self.drawKeyboard(content, theme, arena);
     } else {
@@ -586,17 +635,8 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
     }
 
     // Message and buttons.
-    const message_row = box.child(.{ .y_off = box.height -| 2, .height = 1 });
-    if (self.message.items.len > 0) {
-        const style = if (self.message_is_error) theme.message_error else theme.message_warning;
-        _ = message_row.printSegment(.{ .text = self.message.items, .style = style }, .{ .col_offset = 1, .wrap = .none });
-    } else {
-        const hint: []const u8 = if (self.editing)
-            "Enter keeps the text, Escape drops it"
-        else
-            "Tab moves between the lists and buttons; Space/Enter changes; Escape cancels";
-        _ = message_row.printSegment(.{ .text = hint, .style = theme.line_number }, .{ .col_offset = 1, .wrap = .none });
-    }
+    const message_area = box.child(.{ .x_off = 1, .y_off = box.height -| (1 + message_height), .width = box.width -| 2, .height = message_height });
+    _ = wrap.printText(message_area, message_text, message_style);
     const button_row = box.child(.{ .y_off = box.height -| 1, .height = 1 });
     var col: u16 = 1;
     self.button_hits.clear();
@@ -612,44 +652,79 @@ pub fn draw(self: *OptionsDialog, area: vaxis.Window, theme: Theme, arena: Alloc
     }
 }
 
+/// A row's text: an optional prefix on its first line, then the text,
+/// wrapped in the columns from `indent`, less `reserve` at the right.
+const RowText = struct {
+    prefix: []const u8 = "",
+    indent: u16 = 0,
+    reserve: u16 = 0,
+    text: []const u8,
+};
+
+/// The width of a number's field after its label.
+const number_field_width = 6;
+
+fn rowText(self: *OptionsDialog, arena: Allocator, row: Row) !RowText {
+    return switch (row) {
+        .header => |text| .{ .text = text },
+        .note => |text| .{ .indent = 2, .text = text },
+        .scheme => |scheme| .{
+            .prefix = if (std.mem.eql(u8, self.scheme_ids[scheme], self.values.color_scheme)) "  (*) " else "  ( ) ",
+            .indent = 6,
+            .text = try text_layout.sanitize(arena, self.scheme_ids[scheme]),
+        },
+        .check => |check| .{ .prefix = if (check.value.*) "  [x] " else "  [ ] ", .indent = 6, .text = check.label },
+        // The field follows the label's last line.
+        .number => |number| .{ .indent = 2, .reserve = 1 + number_field_width, .text = number.label },
+    };
+}
+
 fn drawRows(self: *OptionsDialog, content: vaxis.Window, theme: Theme, arena: Allocator) !void {
     var list: std.ArrayList(Row) = .empty;
     defer list.deinit(self.allocator);
     try self.rows(&list);
+    const texts = try arena.alloc(RowText, list.items.len);
+    self.row_lines.clearRetainingCapacity();
+    for (list.items, texts) |row, *text| {
+        text.* = try self.rowText(arena, row);
+        try self.row_lines.append(self.allocator, wrap.textRows(content, text.text, content.width -| text.indent -| text.reserve));
+    }
+    self.page_height = @max(1, content.height);
+    if (self.follow_row) self.showRow(content.height);
+    self.top = @min(self.top, self.maxTop(content.height));
+
     var screen_row: u16 = 0;
-    while (screen_row < content.height) : (screen_row += 1) {
-        const index = self.top + screen_row;
-        if (index >= list.items.len) break;
+    var index = self.top;
+    while (screen_row < content.height and index < list.items.len) : (index += 1) {
+        const text = texts[index];
+        const height: u16 = @min(self.row_lines.items[index], content.height - screen_row);
+        const area = content.child(.{ .y_off = screen_row, .height = height });
+        defer screen_row += height;
         const selected = index == self.row and self.region == .content;
-        const line = content.child(.{ .y_off = screen_row, .height = 1 });
-        const style: vaxis.Style = if (selected and !self.editing) theme.selected else .{};
+        const style: vaxis.Style = switch (list.items[index]) {
+            .header => .{ .bold = true },
+            .note => theme.line_number,
+            else => if (selected and !self.editing) theme.selected else .{},
+        };
+        if (selected and !self.editing) area.fill(.{ .style = style });
+        if (text.prefix.len > 0) _ = area.printSegment(.{ .text = text.prefix, .style = style }, .{ .wrap = .none });
+        const text_area = area.child(.{ .x_off = text.indent, .width = area.width -| text.indent -| text.reserve });
+        const end = wrap.printText(text_area, text.text, style);
         switch (list.items[index]) {
-            .header => |text| _ = line.printSegment(.{ .text = text, .style = .{ .bold = true } }, .{ .wrap = .none }),
-            .note => |text| _ = line.printSegment(.{ .text = text, .style = theme.line_number }, .{ .col_offset = 2, .wrap = .none }),
-            .scheme => |scheme| {
-                if (selected) line.fill(.{ .style = style });
-                const id = self.scheme_ids[scheme];
-                const picked = std.mem.eql(u8, id, self.values.color_scheme);
-                const text = try std.fmt.allocPrint(arena, "  ({s}) {s}", .{ if (picked) "*" else " ", try text_layout.sanitize(arena, id) });
-                _ = line.printSegment(.{ .text = text, .style = style }, .{ .wrap = .none });
-            },
-            .check => |check| {
-                if (selected) line.fill(.{ .style = style });
-                const text = try std.fmt.allocPrint(arena, "  [{s}] {s}", .{ if (check.value.*) "x" else " ", check.label });
-                _ = line.printSegment(.{ .text = text, .style = style }, .{ .wrap = .none });
-            },
-            .number => |number| {
-                if (selected and !self.editing) line.fill(.{ .style = style });
-                const label = try std.fmt.allocPrint(arena, "  {s} ", .{number.label});
-                const after = line.printSegment(.{ .text = label, .style = style }, .{ .wrap = .none });
-                const field = line.child(.{ .x_off = after.col, .width = 6 });
+            .number => |number| if (height == self.row_lines.items[index]) {
+                // After the label's last line; a label that filled its
+                // last line ends at the start of the next.
+                const last_row = if (end.col == 0 and end.row > 0) end.row - 1 else end.row;
+                const last_col = if (end.col == 0 and end.row > 0) text_area.width else end.col;
+                const field = area.child(.{ .x_off = text.indent + last_col + 1, .y_off = last_row, .width = number_field_width, .height = 1 });
                 if (selected and self.editing) {
                     self.input.draw(field, theme, true);
                 } else {
-                    const text = try std.fmt.allocPrint(arena, "{d}", .{number.value.*});
-                    _ = field.printSegment(.{ .text = text, .style = if (selected) style else theme.input }, .{ .wrap = .none });
+                    const value = try std.fmt.allocPrint(arena, "{d}", .{number.value.*});
+                    _ = field.printSegment(.{ .text = value, .style = if (selected) style else theme.input }, .{ .wrap = .none });
                 }
             },
+            else => {},
         }
     }
 }
@@ -663,10 +738,7 @@ fn drawKeyboard(self: *OptionsDialog, content: vaxis.Window, theme: Theme, arena
     const list = content.child(.{ .y_off = 1, .height = content.height -| 1 });
     self.page_height = @max(1, list.height);
     self.rows_rect = .of(list);
-    if (self.follow_row) {
-        if (self.row < self.top) self.top = self.row;
-        if (self.row >= self.top + list.height) self.top = self.row + 1 - list.height;
-    }
+    if (self.follow_row) self.showRow(list.height);
     var screen_row: u16 = 0;
     while (screen_row < list.height) : (screen_row += 1) {
         const index = self.top + screen_row;
