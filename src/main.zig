@@ -57,7 +57,6 @@ pub fn main(init: std.process.Init) !void {
     app.file_search.waker = .{ .context = &loop, .wake = wakeLoop };
     app.search_panel.setClipboard(&app.clipboard);
     app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
-    app.editor.clipboard = &app.clipboard;
     app.find.setClipboard(&app.clipboard);
     app.quick_open.setClipboard(&app.clipboard);
     defer app.shutdown();
@@ -70,7 +69,7 @@ pub fn main(init: std.process.Init) !void {
     try vx.setBracketedPaste(tty.writer(), true);
 
     app.theme = Theme.select(vx.caps);
-    app.editor.width_method = vx.caps.unicode;
+    app.configureEditors(&app.clipboard, vx.caps.unicode);
     app.output.width_method = vx.caps.unicode;
     app.find.find_field.width_method = vx.caps.unicode;
     app.find.replace_field.width_method = vx.caps.unicode;

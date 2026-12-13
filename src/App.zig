@@ -37,7 +37,15 @@ allocator: Allocator,
 io: std.Io,
 
 tree: FileTree,
-editor: Editor,
+/// The open files, in tab order; each is allocated on its own so pointers
+/// to it stay valid.
+editors: std.ArrayList(*Editor) = .empty,
+/// The current tab; always `editors.items[current]`.
+editor: *Editor,
+current: usize = 0,
+/// Given to every editor; set by main.zig through `configureEditors`.
+editor_clipboard: ?*Clipboard = null,
+editor_width_method: text_layout.WidthMethod = .wcwidth,
 output: OutputPanel,
 runner: BuildRunner,
 clipboard: Clipboard,
@@ -60,9 +68,12 @@ focus: Focus = .tree,
 /// LiteIDE's "Hide SideBar" (Alt+0) toggles this.
 tree_visible: bool = true,
 should_quit: bool = false,
-/// Set by the first Ctrl+Q while there are unsaved changes or a running
-/// build; a second Ctrl+Q quits.
+/// Set by the first Ctrl+Q while a build runs; a second Ctrl+Q quits.
 quit_confirmation_pending: bool = false,
+/// A question waiting for an answer (QMessageBox); it takes every key.
+prompt: ?Prompt = null,
+/// While quitting: the next editor to ask about.
+quit_next: usize = 0,
 
 build_command: BuildRunner.Command = .build,
 /// Started once the running command has stopped (LiteIDE's "killold").
@@ -72,6 +83,13 @@ build_started: std.Io.Timestamp = undefined,
 build_output: std.ArrayList(u8) = .empty,
 
 pub const Bottom = enum { output, search };
+
+/// "Save changes to <file>?" with Save, No and Cancel
+/// (EditorManager::closeEditor).
+const Prompt = struct {
+    editor: *Editor,
+    reason: enum { close, quit },
+};
 
 pub const Focus = enum {
     tree,
@@ -92,7 +110,9 @@ fn nextFocus(self: App) Focus {
 pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
     var tree = try FileTree.init(allocator, io, root_path);
     errdefer tree.deinit();
-    var editor = try Editor.init(allocator);
+    const editor = try allocator.create(Editor);
+    errdefer allocator.destroy(editor);
+    editor.* = try Editor.init(allocator);
     errdefer editor.deinit();
     var search_panel = try SearchPanel.init(allocator);
     errdefer search_panel.deinit();
@@ -110,6 +130,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .file_search = FileSearch.init(allocator, io),
         .search_panel = search_panel,
     };
+    try app.editors.append(allocator, editor);
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
     return app;
 }
@@ -117,7 +138,11 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
 pub fn deinit(self: *App) void {
     self.runner.deinit();
     self.tree.deinit();
-    self.editor.deinit();
+    for (self.editors.items) |editor| {
+        editor.deinit();
+        self.allocator.destroy(editor);
+    }
+    self.editors.deinit(self.allocator);
     self.output.deinit();
     self.clipboard.deinit();
     self.find.deinit();
@@ -137,6 +162,16 @@ pub fn shutdown(self: *App) void {
     self.file_search.stop();
 }
 
+/// Settings every editor gets, including ones opened later.
+pub fn configureEditors(self: *App, clipboard: *Clipboard, width_method: text_layout.WidthMethod) void {
+    self.editor_clipboard = clipboard;
+    self.editor_width_method = width_method;
+    for (self.editors.items) |editor| {
+        editor.clipboard = clipboard;
+        editor.width_method = width_method;
+    }
+}
+
 /// Errors are reported in the output panel; the program keeps running.
 pub fn handleKey(self: *App, key: Key) void {
     self.dispatchKey(key) catch |err| {
@@ -145,6 +180,7 @@ pub fn handleKey(self: *App, key: Key) void {
 }
 
 pub fn handlePaste(self: *App, text: []const u8) void {
+    if (self.prompt != null) return;
     self.quit_confirmation_pending = false;
     if (self.quick_open.visible) {
         self.quick_open.paste(text) catch |err| {
@@ -171,6 +207,7 @@ pub fn handlePaste(self: *App, text: []const u8) void {
 }
 
 fn dispatchKey(self: *App, key: Key) !void {
+    if (self.prompt != null) return self.answerPrompt(key);
     // The popup takes every key while it is open, as a Qt popup does.
     if (self.quick_open.visible) {
         switch (try self.quick_open.handleKey(key)) {
@@ -189,6 +226,12 @@ fn dispatchKey(self: *App, key: Key) !void {
     self.quit_confirmation_pending = false;
 
     if (key.matches('s', .{ .ctrl = true })) return self.save();
+    // LiteIDE: CloseFile "Ctrl+W", GotoNextTab "Ctrl+Tab", GotoPreviusTab
+    // "Ctrl+Shift+Tab". Legacy terminals cannot send Ctrl+Tab; Alt+. and
+    // Alt+, do the same.
+    if (key.matches('w', .{ .ctrl = true })) return self.closeEditor(self.current);
+    if (key.matches(Key.tab, .{ .ctrl = true }) or key.matches('.', .{ .alt = true })) return self.switchTab(true);
+    if (key.matches(Key.tab, .{ .ctrl = true, .shift = true }) or key.matches(',', .{ .alt = true })) return self.switchTab(false);
     // LiteIDE gosrc.xml: Build "Ctrl+B;F7", BuildAndRun "Ctrl+R;Ctrl+F7"
     // (killold), Test "Ctrl+T". Stop has no default key there.
     if (key.matches('b', .{ .ctrl = true }) or key.matches(Key.f7, .{})) return self.startBuild(.build);
@@ -285,7 +328,11 @@ fn startFileSearch(self: *App) !void {
     const options = self.search_panel.options();
     if (options.text.len == 0 or options.path.len == 0) return;
     // saveAllEditors
-    if (self.editor.modified and self.editor.path != null) try self.save();
+    for (self.editors.items) |editor| {
+        if (!editor.modified or editor.path == null) continue;
+        try editor.save(self.io);
+        self.output.print(.success, "Saved {s}", .{editor.displayName()});
+    }
     var diagnostic: Regex.Diagnostic = .{};
     self.file_search.start(options, &diagnostic) catch |err| switch (err) {
         error.InvalidPattern => return self.search_panel.searchFailed(diagnostic.message),
@@ -376,13 +423,151 @@ fn replace(self: *App, all: bool) !void {
     }
 }
 
-fn openFile(self: *App, path: []const u8) !void {
-    if (self.editor.modified) {
-        self.output.print(.warning, "{s} has unsaved changes. Save it first (Ctrl+S).", .{self.editor.displayName()});
+// ---------------------------------------------------------------------------
+// Tabs (LiteIDE EditorManager)
+// ---------------------------------------------------------------------------
+
+fn setCurrent(self: *App, index: usize) void {
+    self.current = index;
+    self.editor = self.editors.items[index];
+}
+
+/// EditorManager::gotoNextTab / gotoPrevTab.
+fn switchTab(self: *App, forward: bool) void {
+    const count = self.editors.items.len;
+    const index = if (forward) (self.current + 1) % count else (self.current + count - 1) % count;
+    self.setCurrent(index);
+    self.focus = .editor;
+}
+
+fn newEditor(self: *App) !*Editor {
+    const editor = try self.allocator.create(Editor);
+    errdefer self.allocator.destroy(editor);
+    editor.* = try Editor.init(self.allocator);
+    editor.clipboard = self.editor_clipboard;
+    editor.width_method = self.editor_width_method;
+    return editor;
+}
+
+fn destroyEditor(self: *App, editor: *Editor) void {
+    editor.deinit();
+    self.allocator.destroy(editor);
+}
+
+/// The tab of an open file, comparing resolved paths
+/// (EditorManager::findEditor).
+fn findEditor(self: *App, path: []const u8) !?usize {
+    for (self.editors.items, 0..) |editor, i| {
+        if (editor.path) |open_path| if (try self.samePath(open_path, path)) return i;
+    }
+    return null;
+}
+
+/// The empty, untitled tab zedit starts with; opening a file takes its
+/// place, since LiteIDE starts without any editor.
+fn isPristine(editor: *Editor) bool {
+    return editor.path == null and !editor.modified and editor.rope.len() == 0;
+}
+
+/// EditorManager::openEditor: switches to the file's tab, or opens it in a
+/// new tab at the end. Returns false if it could not be opened.
+fn openTab(self: *App, path: []const u8) !bool {
+    if (try self.findEditor(path)) |index| {
+        self.setCurrent(index);
+        return true;
+    }
+    const editor = try self.newEditor();
+    editor.open(self.io, path) catch |err| {
+        self.destroyEditor(editor);
+        self.output.print(.err, "Cannot open {s}: {s}", .{ path, @errorName(err) });
+        return false;
+    };
+    if (self.editors.items.len == 1 and isPristine(self.editors.items[0])) {
+        self.destroyEditor(self.editors.items[0]);
+        self.editors.items[0] = editor;
+        self.setCurrent(0);
+    } else {
+        self.editors.append(self.allocator, editor) catch |err| {
+            self.destroyEditor(editor);
+            return err;
+        };
+        self.setCurrent(self.editors.items.len - 1);
+    }
+    return true;
+}
+
+/// EditorManager::closeEditor: asks first if the file has unsaved changes.
+fn closeEditor(self: *App, index: usize) !void {
+    const editor = self.editors.items[index];
+    if (editor.modified) {
+        self.setCurrent(index);
+        self.focus = .editor;
+        self.prompt = .{ .editor = editor, .reason = .close };
         return;
     }
-    try self.editor.open(self.io, path);
+    try self.removeEditor(index);
+}
+
+/// Removes a tab; the tab to its right (or else its left) becomes current,
+/// as QTabBar selects. The last tab is replaced by an untitled one.
+fn removeEditor(self: *App, index: usize) !void {
+    if (self.editors.items.len == 1) {
+        const replacement = try self.newEditor();
+        self.destroyEditor(self.editors.items[0]);
+        self.editors.items[0] = replacement;
+        self.setCurrent(0);
+        return;
+    }
+    const editor = self.editors.orderedRemove(index);
+    self.destroyEditor(editor);
+    self.setCurrent(@min(index, self.editors.items.len - 1));
+}
+
+fn answerPrompt(self: *App, key: Key) !void {
+    const prompt = self.prompt.?;
+    const Answer = enum { save, no, cancel };
+    const answer: Answer = if (key.matchesAny(&.{ 's', 'y' }, .{}) or key.codepoint == Key.enter)
+        .save
+    else if (key.matches('n', .{}))
+        .no
+    else if (key.matchesAny(&.{ 'c', Key.escape }, .{}))
+        .cancel
+    else
+        return;
+    self.prompt = null;
+    const index = std.mem.indexOfScalar(*Editor, self.editors.items, prompt.editor) orelse return;
+    switch (answer) {
+        .cancel => {
+            if (prompt.reason == .quit) self.output.print(.info, "Quit canceled.", .{});
+            return;
+        },
+        .save => {
+            if (prompt.editor.path == null) {
+                self.output.print(.warning, "{s} has no file name; Save As is not available yet.", .{prompt.editor.displayName()});
+                return;
+            }
+            prompt.editor.save(self.io) catch |err| {
+                self.output.print(.err, "Saving {s} failed: {s}", .{ prompt.editor.displayName(), @errorName(err) });
+                return;
+            };
+            self.output.print(.success, "Saved {s}", .{prompt.editor.displayName()});
+        },
+        .no => {},
+    }
+    switch (prompt.reason) {
+        .close => try self.removeEditor(index),
+        .quit => {
+            self.quit_next = index + 1;
+            self.continueQuit();
+        },
+    }
+}
+
+fn openFile(self: *App, path: []const u8) !void {
+    const already_open = try self.findEditor(path) != null;
+    if (!try self.openTab(path)) return;
     self.focus = .editor;
+    if (already_open) return;
     self.output.print(.info, "Opened {s} ({d} lines, {s}, {s})", .{
         path,
         self.editor.rope.lineCount(),
@@ -400,16 +585,25 @@ fn save(self: *App) !void {
     self.output.print(.success, "Saved {s}", .{self.editor.displayName()});
 }
 
+/// MainWindow::closeEvent: every file with unsaved changes is asked about
+/// (closeAllEditors); Cancel stops quitting.
 fn requestQuit(self: *App) void {
-    if (!self.quit_confirmation_pending) {
-        if (self.editor.modified) {
-            self.quit_confirmation_pending = true;
-            self.output.print(.warning, "Unsaved changes! Press Ctrl+Q again to quit without saving.", .{});
-            return;
-        }
-        if (self.runner.running) {
-            self.quit_confirmation_pending = true;
-            self.output.print(.warning, "zig build is running. Press Ctrl+Q again to stop it and quit.", .{});
+    if (self.runner.running and !self.quit_confirmation_pending) {
+        self.quit_confirmation_pending = true;
+        self.output.print(.warning, "zig build is running. Press Ctrl+Q again to stop it and quit.", .{});
+        return;
+    }
+    self.quit_next = 0;
+    self.continueQuit();
+}
+
+fn continueQuit(self: *App) void {
+    while (self.quit_next < self.editors.items.len) : (self.quit_next += 1) {
+        const editor = self.editors.items[self.quit_next];
+        if (editor.modified) {
+            self.setCurrent(self.quit_next);
+            self.focus = .editor;
+            self.prompt = .{ .editor = editor, .reason = .quit };
             return;
         }
     }
@@ -533,14 +727,7 @@ fn jumpTo(self: *App, location: OutputPanel.Location) !void {
 /// Opens `path` (unless it is the open file) and puts the cursor on `row`
 /// at `byte_column`, centered.
 fn openAt(self: *App, path: []const u8, row: usize, byte_column: usize) !void {
-    const already_open = if (self.editor.path) |open_path| try self.samePath(open_path, path) else false;
-    if (!already_open) {
-        if (self.editor.modified) {
-            self.output.print(.warning, "{s} has unsaved changes. Save it first (Ctrl+S).", .{self.editor.displayName()});
-            return;
-        }
-        try self.editor.open(self.io, path);
-    }
+    if (!try self.openTab(path)) return;
     try self.editor.goTo(row, byte_column);
     self.focus = .editor;
 }
@@ -577,11 +764,8 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
         self.tree.draw(tree_win, self.theme, self.focus == .tree);
     }
 
-    const editor_title = try std.fmt.allocPrint(arena, " {s}{s} ", .{
-        self.editor.displayName(),
-        if (self.editor.modified) " [+]" else "",
-    });
-    const editor_win = self.panel(win, tree_width, 0, editor_width, editor_height, try text_layout.sanitize(arena, editor_title), .editor);
+    const editor_win = self.panel(win, tree_width, 0, editor_width, editor_height, "", .editor);
+    try self.drawTabs(win.child(.{ .x_off = tree_width + 1, .y_off = 0, .width = editor_width -| 2, .height = 1 }), arena);
     self.editor.find_marks = if (!self.find.visible) null else if (self.find.finder) |*finder| finder else null;
     try self.editor.draw(editor_win, arena, self.theme, self.focus == .editor);
 
@@ -606,12 +790,66 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
     if (self.quick_open.visible) {
         self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
     }
+    if (self.prompt) |prompt| {
+        try self.drawPrompt(win.child(.{ .x_off = tree_width, .y_off = 0, .width = editor_width, .height = editor_height }), prompt, arena);
+    }
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
 }
 
 /// Draws a bordered panel with a title in its top border; returns the inner
 /// window.
+/// The tab bar on the editor's top border: each file's name, with " *"
+/// while it has unsaved changes (EditorManager::modificationChanged).
+fn drawTabs(self: *App, row: vaxis.Window, arena: Allocator) !void {
+    const labels = try arena.alloc([]const u8, self.editors.items.len);
+    for (self.editors.items, labels) |editor, *label| {
+        const name = if (editor.path) |path| std.fs.path.basename(path) else editor.displayName();
+        label.* = try text_layout.sanitize(arena, try std.fmt.allocPrint(arena, " {s}{s} ", .{ name, if (editor.modified) " *" else "" }));
+    }
+    // Start early enough to show the tabs before the current one, and late
+    // enough for the current one to fit.
+    var first = self.current;
+    var used: usize = labels[self.current].len;
+    while (first > 0 and used + labels[first - 1].len + 1 <= row.width) {
+        first -= 1;
+        used += labels[first].len + 1;
+    }
+    const border = if (self.focus == .editor) self.theme.border_focused else self.theme.border;
+    var col: u16 = 0;
+    if (first > 0) {
+        _ = row.printSegment(.{ .text = "<", .style = border }, .{ .wrap = .none });
+        col = 1;
+    }
+    for (labels[first..], first..) |label, i| {
+        if (col + label.len > row.width) {
+            if (col < row.width) _ = row.printSegment(.{ .text = ">", .style = border }, .{ .col_offset = row.width - 1, .wrap = .none });
+            break;
+        }
+        var style = if (i == self.current) self.theme.selected else border;
+        if (i == self.current) style.bold = true;
+        const res = row.printSegment(.{ .text = label, .style = style }, .{ .col_offset = col, .wrap = .none });
+        col = res.col + 1;
+    }
+}
+
+fn drawPrompt(self: *App, area: vaxis.Window, prompt: Prompt, arena: Allocator) !void {
+    const message = try text_layout.sanitize(arena, try std.fmt.allocPrint(arena, "Save changes to {s}?", .{prompt.editor.displayName()}));
+    const buttons = "[S]ave   [N]o   [C]ancel";
+    const width: u16 = @intCast(@min(@as(usize, area.width), @max(message.len, buttons.len) + 4));
+    if (width < 10 or area.height < 4) return;
+    const box = area.child(.{
+        .x_off = (area.width - width) / 2,
+        .y_off = (area.height - 4) / 2,
+        .width = width,
+        .height = 4,
+        .border = .{ .where = .all, .style = self.theme.border_focused },
+    });
+    box.clear();
+    _ = box.printSegment(.{ .text = message }, .{ .col_offset = 1, .wrap = .none });
+    _ = box.printSegment(.{ .text = buttons, .style = .{ .bold = true } }, .{ .row_offset = 1, .col_offset = 1, .wrap = .none });
+}
+
 fn panel(self: *App, parent: vaxis.Window, x: u16, y: u16, width: u16, height: u16, title: []const u8, owner: Focus) vaxis.Window {
     const style = if (self.focus == owner) self.theme.border_focused else self.theme.border;
     const inner = parent.child(.{

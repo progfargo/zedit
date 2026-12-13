@@ -30,7 +30,9 @@ downloaded by `zig build`.
 | F8 | anywhere | stop the running command (LiteIDE has no default key for Stop) |
 | F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
 | Ctrl+S | anywhere | save |
-| Ctrl+Q | anywhere | quit (press twice if there are unsaved changes) |
+| Ctrl+Q | anywhere | quit; asks about each file with unsaved changes (press twice while a build runs) |
+| Ctrl+W | anywhere | close the current file; asks first if it has unsaved changes |
+| Ctrl+Tab, Alt+. / Ctrl+Shift+Tab, Alt+, | anywhere | next / previous tab (Ctrl+Tab needs a terminal that can send it) |
 | Ctrl+L | anywhere | go to line (Quick Open with `:`; Enter goes, Escape closes) |
 | Ctrl+F | anywhere | open the find panel with the selection or the word under the cursor |
 | Ctrl+H | anywhere | open the find panel in replace mode (needs a terminal that tells Ctrl+H from Backspace) |
@@ -125,6 +127,14 @@ downloaded by `zig build`.
   centers it (the last line stays at the bottom of the view), and an invalid
   number leaves the popup open. LiteIDE's other Quick Open filters (files,
   symbols) and its navigation history are not there yet.
+- **Tabs:** follow LiteIDE's editor manager. Opening a file that is already
+  open switches to its tab; other files open in a new tab at the end. A tab
+  shows the file name with ` *` while it has unsaved changes; tabs that do
+  not fit scroll, marked with `<` and `>`. Closing a file with unsaved
+  changes, or quitting, asks "Save changes to ...?" with Save (S, Y or
+  Enter), No (N) and Cancel (C or Escape). Closing a tab selects the one to
+  its right, or else the one to its left. zedit starts with an empty
+  untitled tab, which the first opened file replaces.
 - **File Search:** follows LiteIDE's File Search in its Search Result
   window. The form's defaults are LiteIDE's (whole word, match case and
   regular expression off; subdirectories and auto switch on; the directory
@@ -175,7 +185,7 @@ downloaded by `zig build`.
 
 - [x] `zig build` / `run` / `test` from the editor, with jump-to-error
 - [ ] Choosing other build steps (`zig build -l`) and build options
-- [ ] Multiple open files (tabs)
+- [x] Multiple open files (tabs)
 - [x] Undo / redo
 - [x] Selection, copy, cut, paste
 - [x] Syntax highlighting (Zig, C, C++)
