@@ -84,6 +84,8 @@ pub const Pending = union(enum) {
     shutdown,
     /// Semantic tokens of the document `uri` (owned) at `version`.
     semantic_tokens: struct { uri: []u8, version: i64 },
+    /// Completion asked for at the owner's `generation`.
+    completion: u64,
     /// Anything whose answer is not used.
     ignored,
 };
@@ -96,10 +98,13 @@ pub const Event = union(enum) {
     failed,
     /// Owned by the event; free with `deinit`.
     semantic_tokens: struct { uri: []u8, version: i64, data: []u32 },
+    /// The answer to a completion request; `result` belongs to `parsed`.
+    completion: struct { generation: u64, parsed: json.Parsed(json.Value), result: json.Value },
 
     pub fn deinit(event: Event, allocator: Allocator) void {
         switch (event) {
             .ready, .failed => {},
+            .completion => |completion| completion.parsed.deinit(),
             .semantic_tokens => |tokens| {
                 allocator.free(tokens.uri);
                 allocator.free(tokens.data);
@@ -185,6 +190,11 @@ pub fn start(self: *LspClient, root: []const u8) !void {
             .offsetEncoding = &[_][]const u8{ "utf-8", "utf-16" },
             .textDocument = .{
                 .synchronization = .{ .didSave = true, .dynamicRegistration = false },
+                .completion = .{
+                    .dynamicRegistration = false,
+                    .completionItem = .{ .snippetSupport = true },
+                    .contextSupport = true,
+                },
                 .semanticTokens = .{
                     .dynamicRegistration = false,
                     .requests = .{ .full = true },
@@ -435,7 +445,9 @@ pub fn poll(self: *LspClient, events: *std.ArrayList(Event)) !void {
 
 fn handleMessage(self: *LspClient, body: []const u8, events: *std.ArrayList(Event)) !void {
     var parsed = json.parseFromSlice(json.Value, self.allocator, body, .{}) catch return;
-    defer parsed.deinit();
+    // A completion answer keeps it; see the event.
+    var keep = false;
+    defer if (!keep) parsed.deinit();
     if (parsed.value != .object) return;
     const message = parsed.value.object;
     const id = message.get("id");
@@ -477,6 +489,11 @@ fn handleMessage(self: *LspClient, body: []const u8, events: *std.ArrayList(Even
             const uri = try self.allocator.dupe(u8, tokens.uri);
             errdefer self.allocator.free(uri);
             try events.append(self.allocator, .{ .semantic_tokens = .{ .uri = uri, .version = tokens.version, .data = data } });
+        },
+        .completion => |generation| {
+            if (message.get("error") != null) return;
+            try events.append(self.allocator, .{ .completion = .{ .generation = generation, .parsed = parsed, .result = result } });
+            keep = true;
         },
         .shutdown, .ignored => {},
     }

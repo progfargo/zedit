@@ -127,6 +127,8 @@ lsp: LspDocument = .{},
 semantic_tokens: std.ArrayList(SemanticToken) = .empty,
 /// Scratch line for positions of recorded changes.
 change_line: std.ArrayList(u8) = .empty,
+/// Where the text area was drawn last, in screen cells, for popups.
+text_area: ?struct { x: i17, y: i17, width: u16, height: u16 } = null,
 
 pub const SemanticToken = struct {
     row: usize,
@@ -621,6 +623,116 @@ pub fn setSemanticTokens(
         if (from >= to) continue;
         try self.semantic_tokens.append(self.allocator, .{ .row = row, .start = from, .end = to, .category = category });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Code completion support
+// ---------------------------------------------------------------------------
+
+/// LiteEditorWidget::textUnderCursor: the text before the cursor matched by
+/// `[a-zA-Z0-9_.]+[a-zA-Z0-9_.:]*$`, as its start column and its text
+/// (valid until the next call).
+pub fn completionPrefix(self: *Editor) !struct { start: usize, text: []const u8 } {
+    const line = (try self.loadLine(self.row))[0..self.col];
+    var start = line.len;
+    while (start > 0 and isPrefixChar(line[start - 1])) start -= 1;
+    while (start < line.len and line[start] == ':') start += 1;
+    return .{ .start = start, .text = line[start..] };
+}
+
+fn isPrefixChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '.' or c == ':';
+}
+
+pub fn cursorInStringOrComment(self: *Editor) !bool {
+    const line = try self.copyLine(self.row);
+    defer self.allocator.free(line);
+    return self.isInStringOrComment(line, self.col);
+}
+
+/// The screen cell of byte column `col` in line `row`, if it was on screen
+/// in the last drawing.
+pub fn screenCell(self: *Editor, row: usize, col: usize) !?struct { x: i17, y: i17 } {
+    const area = self.text_area orelse return null;
+    if (row < self.scroll_row or row >= self.scroll_row + area.height) return null;
+    const line = try self.loadLine(row);
+    const column = text_layout.columnOf(line, @min(col, line.len), self.width_method);
+    if (column < self.scroll_column or column >= self.scroll_column + area.width) return null;
+    return .{ .x = area.x + @as(i17, @intCast(column - self.scroll_column)), .y = area.y + @as(i17, @intCast(row - self.scroll_row)) };
+}
+
+/// The offset of a language server position, clamped to the text.
+pub fn offsetOfPosition(self: *Editor, line: usize, character: usize, utf16: bool) !usize {
+    if (line >= self.rope.lineCount()) return self.rope.len();
+    const start = self.rope.lineStart(line);
+    const length = self.contentLength(line);
+    if (!utf16) return start + @min(character, length);
+    self.change_line.clearRetainingCapacity();
+    try self.rope.appendRange(self.allocator, start, start + length, &self.change_line);
+    return start + byteOfUtf16(self.change_line.items, character);
+}
+
+/// The byte at `offset`, or null at the end of a line or the text.
+pub fn byteAt(self: *Editor, offset: usize) !?u8 {
+    if (offset >= self.rope.len()) return null;
+    var byte: std.ArrayList(u8) = .empty;
+    defer byte.deinit(self.allocator);
+    try self.rope.appendRange(self.allocator, offset, offset + 1, &byte);
+    return if (byte.items[0] == '\n' or byte.items[0] == '\r') null else byte.items[0];
+}
+
+/// The line up to the cursor; valid until the next call.
+pub fn textBeforeCursor(self: *Editor) ![]const u8 {
+    return (try self.loadLine(self.row))[0..self.col];
+}
+
+/// The offset `units` (in the server's units) after the cursor, within
+/// the line.
+pub fn offsetAfterCursor(self: *Editor, units: usize, utf16: bool) !usize {
+    const line = try self.loadLine(self.row);
+    const after = line[self.col..];
+    const bytes = if (utf16) byteOfUtf16(after, units) else @min(units, after.len);
+    return self.cursorOffset() + bytes;
+}
+
+pub fn cursorOffsetPublic(self: Editor) usize {
+    return self.cursorOffset();
+}
+
+pub const Replacement = struct { start: usize, end: usize, text: []const u8 };
+
+/// Inserts a completion as one undo step (LiteCompleter::insertCompletion):
+/// `main` replaces the typed word, `additional` (such as an include the
+/// server adds) are applied with it, and `select_start` to `select_end` of
+/// the inserted text are selected (the cursor goes there when empty).
+pub fn applyCompletion(self: *Editor, main: Replacement, select_start: usize, select_end: usize, additional: []const Replacement) !void {
+    self.beginAction();
+    errdefer self.endAction() catch {};
+    var edits: std.ArrayList(Replacement) = .empty;
+    defer edits.deinit(self.allocator);
+    try edits.append(self.allocator, main);
+    var shift: isize = 0;
+    for (additional) |edit| {
+        // Edits that overlap the main one are left out.
+        if (edit.end > main.start and edit.start < main.end) continue;
+        if (edit.end <= main.start) shift += @as(isize, @intCast(edit.text.len)) - @as(isize, @intCast(edit.end - edit.start));
+        try edits.append(self.allocator, edit);
+    }
+    std.sort.insertion(Replacement, edits.items, {}, struct {
+        fn later(_: void, a: Replacement, b: Replacement) bool {
+            return a.start > b.start;
+        }
+    }.later);
+    for (edits.items) |edit| {
+        try self.deleteRange(edit.start, edit.end);
+        try self.insertAt(edit.start, edit.text);
+    }
+    const base: usize = @intCast(@as(isize, @intCast(main.start)) + shift);
+    self.anchor = if (select_start != select_end) self.posOf(base + select_start) else null;
+    self.setCursor(base + select_end);
+    self.follow_cursor = true;
+    self.markModified();
+    try self.endAction();
 }
 
 /// The whole text, for the language server.
@@ -2454,6 +2566,7 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
     if (win.width <= gutter_width or win.height == 0) return;
     const text_width = win.width - gutter_width;
     self.view_height = win.height;
+    self.text_area = .{ .x = win.x_off + gutter_width, .y = win.y_off, .width = text_width, .height = win.height };
 
     const cursor_line = try self.loadLine(self.row);
     const cursor_column = text_layout.columnOf(cursor_line, self.col, self.width_method);

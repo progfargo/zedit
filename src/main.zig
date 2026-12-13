@@ -126,6 +126,7 @@ test {
     _ = @import("search.zig");
     _ = @import("BuildMenu.zig");
     _ = @import("LspClient.zig");
+    _ = @import("Completion.zig");
     _ = @import("LineEdit.zig");
     _ = @import("FindPanel.zig");
     _ = @import("QuickOpen.zig");

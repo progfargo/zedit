@@ -29,6 +29,7 @@ const PathPrompt = @import("PathPrompt.zig");
 const FileWatcher = @import("FileWatcher.zig");
 const BuildMenu = @import("BuildMenu.zig");
 const LspClient = @import("LspClient.zig");
+const Completion = @import("Completion.zig");
 const syntax = @import("syntax.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
@@ -110,6 +111,17 @@ lsp_clients: std.EnumArray(LspServer, LspClient),
 /// The tree root as an absolute path, for the servers; owned.
 lsp_root: ?[:0]u8 = null,
 lsp_events: std.ArrayList(LspClient.Event) = .empty,
+/// The code completion popup and the request behind it.
+completion: Completion,
+/// Counts completion requests; only the answer to the last one is used.
+completion_generation: u64 = 0,
+completion_pending: bool = false,
+/// Where the word being completed starts, in the editor it was asked in.
+completion_anchor: ?CompletionAnchor = null,
+/// The anchor the popup's items were asked for.
+completion_items_anchor: ?CompletionAnchor = null,
+/// The cursor when the items were asked for, in the server's units.
+completion_request_character: usize = 0,
 build_started: std.Io.Timestamp = undefined,
 /// Scratch buffer for output collected from the runner.
 build_output: std.ArrayList(u8) = .empty,
@@ -134,6 +146,19 @@ pub const LspServer = enum {
             .zls => "Zig",
             .clangd => "C and C++",
         };
+    }
+};
+
+const CompletionAnchor = struct {
+    editor: *Editor,
+    row: usize,
+    /// Byte column where the word starts.
+    start: usize,
+    /// After a '.'.
+    member: bool,
+
+    fn eql(a: CompletionAnchor, b: CompletionAnchor) bool {
+        return a.editor == b.editor and a.row == b.row and a.start == b.start;
     }
 };
 
@@ -217,6 +242,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
             .zls = LspClient.init(allocator, io, "zls"),
             .clangd = LspClient.init(allocator, io, "clangd"),
         }),
+        .completion = Completion.init(allocator),
     };
     try app.editors.append(allocator, editor);
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
@@ -253,6 +279,7 @@ pub fn deinit(self: *App) void {
     for (self.lsp_events.items) |event| event.deinit(self.allocator);
     self.lsp_events.deinit(self.allocator);
     if (self.lsp_root) |root| self.allocator.free(root);
+    self.completion.deinit();
     self.* = undefined;
 }
 
@@ -290,6 +317,16 @@ pub fn handleKey(self: *App, key: Key) void {
 /// goes on with changed files once no question is open. main.zig calls it
 /// once at start.
 pub fn afterEvent(self: *App) void {
+    // The popup belongs to the editor it was opened in, while it has the
+    // focus and nothing covers it.
+    if (self.completion.visible) {
+        const anchor = self.completion_items_anchor;
+        if (self.focus != .editor or anchor == null or anchor.?.editor != self.editor or self.prompt != null or
+            self.path_prompt.visible or self.quick_open.visible or self.build_menu.visible)
+        {
+            self.completion.hide();
+        }
+    }
     self.syncLsp() catch |err| {
         self.output.print(.err, "Language server: {s}", .{@errorName(err)});
     };
@@ -388,6 +425,16 @@ fn dispatchKey(self: *App, key: Key) !void {
         }
         return;
     }
+    // The completion popup takes its keys first (CodeCompleter's event
+    // filter), Ctrl+N and Ctrl+P included.
+    if (self.completion.visible and self.focus == .editor) {
+        switch (self.completion.handleKey(key)) {
+            .consumed => return,
+            .accept => return self.acceptCompletion(),
+            .close => return,
+            .pass => if (key.mods.ctrl or key.mods.alt) self.completion.hide(),
+        }
+    }
     if (key.matches('q', .{ .ctrl = true })) return self.requestQuit();
     self.quit_confirmation_pending = false;
 
@@ -448,7 +495,13 @@ fn dispatchKey(self: *App, key: Key) !void {
             .none => {},
             .open_file => |path| _ = try self.openFile(path),
         },
-        .editor => try self.editor.handleKey(key),
+        .editor => {
+            // LiteIDE: CodeComplete "Ctrl+Space"; legacy terminals send
+            // it as Ctrl+@.
+            if (key.matches(' ', .{ .ctrl = true }) or key.matches('@', .{ .ctrl = true })) return self.completeAtCursor(true);
+            try self.editor.handleKey(key);
+            try self.completeAfterKey(key);
+        },
         .find => switch (try self.find.handleKey(key)) {
             .none => {},
             .find_next => try self.findNext(false),
@@ -1332,6 +1385,7 @@ fn pollLsp(self: *App) !void {
                     }
                 }
             },
+            .completion => |completion| try self.completionAnswered(completion.generation, completion.result),
             .semantic_tokens => |tokens| for (self.editors.items) |editor| {
                 const uri = editor.lsp.uri orelse continue;
                 if (editor.lsp.server != index or !std.mem.eql(u8, uri, tokens.uri)) continue;
@@ -1347,6 +1401,165 @@ fn pollLsp(self: *App) !void {
         };
     }
     try self.syncLsp();
+}
+
+// ---------------------------------------------------------------------------
+// Code completion
+// ---------------------------------------------------------------------------
+
+/// The server for the current editor, if it is ready and has the file open.
+fn currentServer(self: *App) ?*LspClient {
+    const kind = LspServer.forLanguage(self.editor.language) orelse return null;
+    const client = self.lsp_clients.getPtr(kind);
+    if (client.state != .ready or self.editor.lsp.uri == null) return null;
+    return client;
+}
+
+/// The end of LiteEditorWidget::keyPressEvent: after a key reaches the
+/// editor, decides whether the popup filters, opens or closes.
+fn completeAfterKey(self: *App, key: Key) !void {
+    if (self.currentServer() == null) return self.completion.hide();
+    if (try self.editor.cursorInStringOrComment()) return self.completion.hide();
+    if (key.mods.ctrl) {
+        if (key.text != null) self.completion.hide();
+        return;
+    }
+    if (key.codepoint == Key.tab) return;
+    // Qt gives Backspace text too.
+    const text: []const u8 = key.text orelse if (key.codepoint == Key.backspace) "\x08" else "";
+    if (text.len == 0) return self.completion.hide();
+
+    const prefix = try self.editor.completionPrefix();
+    const ends_with_dot = prefix.text.len > 0 and prefix.text[prefix.text.len - 1] == '.';
+    const has_modifier = (key.mods.alt or key.mods.super or key.mods.meta or key.mods.hyper) and !ends_with_dot;
+    const end_of_word = "~!@#$%^&*()+{}|\"<>?,/;'[]\\-=";
+    const ends_word = std.mem.indexOfScalar(u8, end_of_word, text[text.len - 1]) != null;
+    // The minimum prefix length is LiteIDE's default, 1.
+    if (has_modifier or (prefix.text.len < 1 and !ends_with_dot) or ends_word) return self.completion.hide();
+    try self.completeAtCursor(false);
+}
+
+/// Shows completions for the word before the cursor: filters the items
+/// already there, or asks the server. `force` (Ctrl+Space) always asks.
+fn completeAtCursor(self: *App, force: bool) !void {
+    const client = self.currentServer() orelse return;
+    if (force and try self.editor.cursorInStringOrComment()) return;
+    const prefix = try self.editor.completionPrefix();
+    const qualifier_end = if (std.mem.lastIndexOfScalar(u8, prefix.text, '.')) |dot| dot + 1 else 0;
+    const anchor: CompletionAnchor = .{
+        .editor = self.editor,
+        .row = self.editor.row,
+        .start = prefix.start + qualifier_end,
+        .member = qualifier_end > 0,
+    };
+    const word = prefix.text[qualifier_end..];
+    if (!force and !self.completion.incomplete) {
+        if (self.completion_items_anchor) |items_anchor| if (items_anchor.eql(anchor)) {
+            return self.completion.filter(word);
+        };
+    }
+    if (!force and self.completion_pending) {
+        if (self.completion_anchor) |pending| if (pending.eql(anchor)) return;
+    }
+
+    // The server must have the text as it is now.
+    try self.syncDocument(self.editor);
+    const position = try self.serverPosition(client);
+    self.completion_generation += 1;
+    try client.request("textDocument/completion", .{
+        .textDocument = DocumentId{ .uri = self.editor.lsp.uri.? },
+        .position = position,
+        .context = if (anchor.member and word.len == 0 and !force)
+            CompletionContext{ .triggerKind = 2, .triggerCharacter = "." }
+        else
+            CompletionContext{ .triggerKind = 1 },
+    }, .{ .completion = self.completion_generation });
+    self.completion_pending = true;
+    self.completion_anchor = anchor;
+    self.completion_request_character = position.character;
+}
+
+const CompletionContext = struct { triggerKind: u8, triggerCharacter: ?[]const u8 = null };
+
+fn serverPosition(self: *App, client: *LspClient) !LspPosition {
+    const editor = self.editor;
+    if (client.encoding == .utf8) return .{ .line = editor.row, .character = editor.col };
+    return .{ .line = editor.row, .character = Editor.utf16Length(try editor.textBeforeCursor()) };
+}
+
+fn completionAnswered(self: *App, generation: u64, result: std.json.Value) !void {
+    if (generation != self.completion_generation) return;
+    self.completion_pending = false;
+    const anchor = self.completion_anchor orelse return;
+    if (anchor.editor != self.editor or self.editor.row != anchor.row or self.focus != .editor) return;
+    const prefix = try self.editor.completionPrefix();
+    const qualifier_end = if (std.mem.lastIndexOfScalar(u8, prefix.text, '.')) |dot| dot + 1 else 0;
+    // The cursor left the word.
+    if (prefix.start + qualifier_end != anchor.start) return;
+    try self.completion.setItems(result, anchor.member);
+    self.completion_items_anchor = anchor;
+    try self.completion.filter(prefix.text[qualifier_end..]);
+}
+
+/// LiteCompleter::insertCompletion with the server's item: its text edit
+/// (or text) replaces the word, snippets are expanded with their first
+/// placeholder selected, and the item's additional edits go in the same
+/// undo step.
+fn acceptCompletion(self: *App) !void {
+    const item = self.completion.selectedItem() orelse return;
+    const client = self.currentServer() orelse return;
+    const anchor = self.completion_items_anchor orelse return;
+    const editor = self.editor;
+    if (anchor.editor != editor or editor.row != anchor.row) return;
+    const utf16 = client.encoding == .utf16;
+    const cursor = editor.cursorOffsetPublic();
+    const line_start = try editor.offsetOfPosition(editor.row, 0, false);
+
+    var start = line_start + anchor.start;
+    var end = cursor;
+    if (item.range) |range| if (range.start.line == editor.row and range.end.line == editor.row) {
+        const range_start = try editor.offsetOfPosition(range.start.line, range.start.character, utf16);
+        if (range_start <= cursor) start = range_start;
+        // What the range covers after the cursor when it was asked for.
+        if (range.end.character > self.completion_request_character) {
+            const after = range.end.character - self.completion_request_character;
+            end = try editor.offsetAfterCursor(after, utf16);
+        }
+    };
+
+    var expanded: Completion.Expanded = if (item.snippet)
+        try Completion.expandSnippet(self.allocator, item.text)
+    else
+        .{ .text = try self.allocator.dupe(u8, item.text), .select_start = item.text.len, .select_end = item.text.len };
+    defer self.allocator.free(expanded.text);
+    if (item.isFunction()) {
+        // LiteIDE's "func" items: the name and "()", the cursor between
+        // the parentheses unless there are no parameters; just the name
+        // when a '(' follows already.
+        const name_end = std.mem.indexOfScalar(u8, expanded.text, '(') orelse expanded.text.len;
+        const has_parameters = Completion.hasParameters(expanded.text, item.detail);
+        const next = try editor.byteAt(end);
+        const text = if (next == '(')
+            try self.allocator.dupe(u8, expanded.text[0..name_end])
+        else
+            try std.mem.concat(self.allocator, u8, &.{ expanded.text[0..name_end], "()" });
+        self.allocator.free(expanded.text);
+        const cursor_at = if (next == '(') name_end else if (has_parameters) name_end + 1 else name_end + 2;
+        expanded = .{ .text = text, .select_start = cursor_at, .select_end = cursor_at };
+    }
+
+    var additional: std.ArrayList(Editor.Replacement) = .empty;
+    defer additional.deinit(self.allocator);
+    for (item.additional) |edit| {
+        try additional.append(self.allocator, .{
+            .start = try editor.offsetOfPosition(edit.start.line, edit.start.character, utf16),
+            .end = try editor.offsetOfPosition(edit.end.line, edit.end.character, utf16),
+            .text = edit.text,
+        });
+    }
+    try editor.applyCompletion(.{ .start = start, .end = end, .text = expanded.text }, expanded.select_start, expanded.select_end, additional.items);
+    self.completion.clear();
+    self.completion_items_anchor = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1560,6 +1773,13 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
 
     if (self.quick_open.visible) {
         try self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme, arena);
+    }
+    if (self.completion.visible and self.focus == .editor) {
+        if (self.completion_items_anchor) |anchor| {
+            if (try self.editor.screenCell(anchor.row, anchor.start)) |cell| {
+                try self.completion.draw(win.child(.{ .height = content_height }), cell.x, cell.y + 1, self.theme, arena);
+            }
+        }
     }
     // Dialogs and message boxes are centered on the screen.
     const screen = win.child(.{ .height = content_height });

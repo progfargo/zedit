@@ -87,6 +87,9 @@ language is shown without colors.
 | Ctrl+J | editor | join lines |
 | Ctrl+/ | editor | toggle comments on the selected lines |
 | Ctrl+E | editor | go to the matching bracket |
+| Ctrl+Space | editor | code completion (legacy terminals send it as Ctrl+@, which works too) |
+| ↑ ↓ PgUp PgDn, Ctrl+N / Ctrl+P | completion popup | choose an item (↑ ↓ and Ctrl+N/P wrap around) |
+| Enter, Tab / Escape, Shift+Tab | completion popup | insert the item / close the popup |
 | ↑ ↓ PgUp PgDn Home End | output | select a line |
 | ↑ ↓ PgUp PgDn Home End, Enter | build popup | choose a step, run it |
 | Tab / Shift+Tab | build popup | next / previous field (steps, build arguments, run arguments) |
@@ -120,6 +123,21 @@ language is shown without colors.
   the indentation before the cursor rounded down to whole units, adds one
   after a line ending in `{` or `(`, and Enter between `{}` or `()` puts the
   closing bracket on its own line.
+- **Code completion:** the items come from the language server. The popup
+  opens as a word or a `.` is typed outside strings and comments, and
+  closes on a character that ends a word, on keys without text and on
+  Ctrl with a letter; Ctrl+Space opens it by hand. Items are filtered as
+  the word grows (asking the server again when it said its list was
+  incomplete): each typed character must follow in order, separated only
+  by letters, digits and `_`, case ignored; at the start of the item, or
+  anywhere after a `.`. Items that continue the word come first, then
+  alphabetical order with numbers compared by value. The first item
+  starting with the word is selected; the popup closes when it equals the
+  word. A function is inserted with `()`, the cursor between them unless
+  it takes no parameters, or by name alone before a `(`. Other items use
+  the server's text: a snippet is inserted with its first placeholder
+  selected, and edits the server adds elsewhere (such as an `#include`)
+  are made in the same undo step.
 - **Brackets and quotes:** typing `(`, `[`, `{`, `"` or `'` adds the closing
   character after the cursor, except inside strings and comments, before a
   letter or digit, after a backslash in a string, and when the typed bracket
@@ -292,6 +310,9 @@ language is shown without colors.
   character). Zig files get the same rules as C and C++.
 - **Overwrite mode:** each key typed in overwrite mode is one undo step
   instead of two (the removed character and the typed one).
+- **Code completion:** items come from the language server instead of the
+  word and API lists; whether a function takes parameters comes from the
+  server's item.
 - **Syntax highlighting:** colors come from language servers instead of
   Kate syntax definitions, so a language has no colors without its server.
 - **Watching files:** paths are checked every half second rather than
@@ -308,6 +329,7 @@ language is shown without colors.
 - [x] Find and replace in the file
 - [x] Search in files
 - [x] Highlighting from language servers (ZLS, clangd)
-- [ ] Language servers: diagnostics, completion, go to definition, outline
+- [x] Code completion from language servers
+- [ ] Language servers: diagnostics, go to definition, outline
 - [x] Refresh the file tree; detect files changed on disk
 - [x] Save As / new file
