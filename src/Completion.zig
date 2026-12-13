@@ -32,6 +32,10 @@ incomplete: bool = false,
 /// Whether the items are for a member (after a '.'): then a match need not
 /// start at the beginning (CodeCompleterProxyModel without '^').
 member: bool = false,
+/// View > Options > Editor: fuzzy matching, and case sensitivity of the
+/// other matching.
+fuzzy: bool = true,
+case_sensitive: bool = false,
 /// The word the items are filtered by.
 word: std.ArrayList(u8) = .empty,
 
@@ -208,6 +212,8 @@ pub fn filter(self: *Completion, word: []const u8) !void {
     for (self.items.items, 0..) |item, i| {
         if (word.len == 0) {
             try self.shown.append(self.allocator, i);
+        } else if (!self.fuzzy) {
+            if (prefixMatch(item.filter, word, self.case_sensitive)) try self.shown.append(self.allocator, i);
         } else if (fuzzyMatch(item.filter, word)) |position| {
             if (position == 0) {
                 try self.shown.append(self.allocator, i);
@@ -277,6 +283,52 @@ pub fn fuzzyMatch(text: []const u8, word: []const u8) ?usize {
         if (matched == word.len) return start;
     }
     return null;
+}
+
+/// CodeCompleterProxyModel's matching without fuzzy: the word at the start
+/// of the text, where each character after the first may also begin a
+/// later part of a camelCase or snake_case name. Case insensitive, a
+/// character may skip lowercase letters, digits and '_' to match its
+/// uppercase form, or skip a run of letters and digits ending in '_' to
+/// match its lowercase form; case sensitive, an uppercase character does
+/// the first and any other the second.
+pub fn prefixMatch(text: []const u8, word: []const u8, case_sensitive: bool) bool {
+    if (word.len == 0) return true;
+    if (text.len == 0) return false;
+    const first_ok = if (case_sensitive) text[0] == word[0] else std.ascii.toLower(text[0]) == std.ascii.toLower(word[0]);
+    if (!first_ok) return false;
+    return matchRest(text, 1, word, 1, case_sensitive);
+}
+
+fn matchRest(text: []const u8, pos: usize, word: []const u8, index: usize, case_sensitive: bool) bool {
+    if (index == word.len) return true;
+    const c = word[index];
+    const upper = std.ascii.toUpper(c);
+    const lower = std.ascii.toLower(c);
+    const try_upper = !case_sensitive or std.ascii.isUpper(c);
+    const try_lower = !case_sensitive or !std.ascii.isUpper(c);
+    const upper_target = if (case_sensitive) c else upper;
+    const lower_target = if (case_sensitive) c else lower;
+    if (try_upper) {
+        // [a-z0-9_]* then the uppercase character.
+        var i = pos;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == upper_target and matchRest(text, i + 1, word, index + 1, case_sensitive)) return true;
+            if (!(std.ascii.isLower(text[i]) or std.ascii.isDigit(text[i]) or text[i] == '_')) break;
+        }
+    }
+    if (try_lower) {
+        // The lowercase character right away, or after [a-zA-Z0-9]*_.
+        if (pos < text.len and text[pos] == lower_target and matchRest(text, pos + 1, word, index + 1, case_sensitive)) return true;
+        var i = pos;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == '_') {
+                if (i + 1 < text.len and text[i + 1] == lower_target and matchRest(text, i + 2, word, index + 1, case_sensitive)) return true;
+            }
+            if (!std.ascii.isAlphanumeric(text[i])) break;
+        }
+    }
+    return false;
 }
 
 fn isWordChar(c: u8) bool {
@@ -649,4 +701,18 @@ test "expandSnippet" {
         try testing.expectEqual(case[2], expanded.select_start);
         try testing.expectEqual(case[3], expanded.select_end);
     }
+}
+
+test "matching without fuzzy follows camelCase and snake_case" {
+    try testing.expect(prefixMatch("indexOf", "iO", false));
+    try testing.expect(prefixMatch("indexOf", "io", false));
+    try testing.expect(prefixMatch("index_of", "io", false));
+    try testing.expect(prefixMatch("index_of", "ind", false));
+    try testing.expect(!prefixMatch("findIndex", "ind", false));
+    try testing.expect(prefixMatch("IndexOf", "index", false));
+    try testing.expect(!prefixMatch("IndexOf", "index", true));
+    try testing.expect(prefixMatch("indexOf", "iO", true));
+    try testing.expect(!prefixMatch("indexOf", "io", true));
+    try testing.expect(prefixMatch("index_of", "io", true));
+    try testing.expect(prefixMatch("anything", "", true));
 }

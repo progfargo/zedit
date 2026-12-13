@@ -10,68 +10,12 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const Theme = @import("theme.zig").Theme;
+const Keymap = @import("Keymap.zig");
 const Key = vaxis.Key;
 
 const MenuBar = @This();
 
-pub const Command = enum {
-    new_file,
-    open_file,
-    open_folder,
-    save,
-    save_as,
-    save_all,
-    close_file,
-    close_all_files,
-    close_folder,
-    close_all_folders,
-    exit,
-
-    undo,
-    redo,
-    cut,
-    copy,
-    paste,
-    select_all,
-    duplicate,
-    copy_line,
-    delete_line,
-    cut_line,
-    move_line_up,
-    move_line_down,
-    copy_line_up,
-    copy_line_down,
-    join_lines,
-    insert_line_before,
-    insert_line_after,
-    go_to_line,
-    go_to_matching_brace,
-    code_complete,
-    toggle_comment,
-
-    find,
-    find_next,
-    find_previous,
-    replace,
-    file_search,
-
-    hide_sidebar,
-    build_output,
-    search_result,
-    navigate_backward,
-    navigate_forward,
-
-    quick_open_file,
-
-    build_configuration,
-    stop_action,
-    clear_output,
-    build,
-    build_and_run,
-    @"test",
-
-    about,
-};
+pub const Command = Keymap.Command;
 
 pub const Entry = union(enum) {
     action: Action,
@@ -79,8 +23,6 @@ pub const Entry = union(enum) {
     separator,
 
     pub const Action = struct {
-        label: []const u8,
-        shortcut: []const u8 = "",
         command: Command,
     };
 
@@ -91,7 +33,7 @@ pub const Entry = union(enum) {
 
     fn label(entry: Entry) []const u8 {
         return switch (entry) {
-            .action => |action| action.label,
+            .action => |action| action.command.label(),
             .submenu => |submenu| submenu.label,
             .separator => "",
         };
@@ -109,8 +51,8 @@ pub const Menu = struct {
     }
 };
 
-fn act(label: []const u8, shortcut: []const u8, command: Command) Entry {
-    return .{ .action = .{ .label = label, .shortcut = shortcut, .command = command } };
+fn act(command: Command) Entry {
+    return .{ .action = .{ .command = command } };
 }
 
 fn sub(label: []const u8, entries: []const Entry) Entry {
@@ -120,91 +62,93 @@ fn sub(label: []const u8, entries: []const Entry) Entry {
 const sep: Entry = .separator;
 
 /// LiteIDE's menus (ActionManager, LiteApp::createMenus, LiteEditor,
-/// LiteFind, QuickOpenManager, LiteBuild) with the items zedit has. The
-/// shortcuts are zedit's keys.
+/// LiteFind, QuickOpenManager, LiteBuild) with the items zedit has. Each
+/// item shows the first key bound to its command.
 pub const menus = [_]Menu{
     .{ .title = "&File", .entries = &.{
-        act("New...", "Ctrl+N", .new_file),
-        act("Open File...", "Ctrl+O", .open_file),
-        act("Open Folder...", "", .open_folder),
+        act(.new_file),
+        act(.open_file),
+        act(.open_folder),
         sep,
-        act("Save File", "Ctrl+S", .save),
-        act("Save File As...", "Ctrl+Shift+S", .save_as),
-        act("Save All Files", "", .save_all),
+        act(.save),
+        act(.save_as),
+        act(.save_all),
         sep,
-        act("Close File", "Ctrl+W", .close_file),
-        act("Close All Files", "", .close_all_files),
-        act("Close Folder", "", .close_folder),
-        act("Close All Folders", "", .close_all_folders),
+        act(.close_file),
+        act(.close_all_files),
+        act(.close_folder),
+        act(.close_all_folders),
         sep,
-        act("Exit", "Ctrl+Q", .exit),
+        act(.exit),
     } },
     .{ .title = "&Edit", .entries = &.{
-        act("Undo", "Ctrl+Z", .undo),
-        act("Redo", "Ctrl+Y", .redo),
+        act(.undo),
+        act(.redo),
         sep,
-        act("Cut", "Ctrl+X", .cut),
-        act("Copy", "Ctrl+C", .copy),
-        act("Paste", "Ctrl+V", .paste),
+        act(.cut),
+        act(.copy),
+        act(.paste),
         sep,
-        act("Select All", "Ctrl+A", .select_all),
+        act(.select_all),
         sep,
         sub("Advanced", &.{
-            act("Duplicate", "Ctrl+Shift+D", .duplicate),
-            act("Copy Line", "Ctrl+Ins", .copy_line),
-            act("Delete Line", "Ctrl+Shift+K", .delete_line),
-            act("Cut Line", "Shift+Del", .cut_line),
-            act("Move Line Up", "Ctrl+Shift+Up", .move_line_up),
-            act("Move Line Down", "Ctrl+Shift+Down", .move_line_down),
-            act("Copy Line Up", "Ctrl+Alt+Up", .copy_line_up),
-            act("Copy Line Down", "Ctrl+Alt+Down", .copy_line_down),
-            act("Join Lines", "Ctrl+J", .join_lines),
-            act("Insert Line Before", "Ctrl+Shift+Enter", .insert_line_before),
-            act("Insert Line After", "Ctrl+Enter", .insert_line_after),
+            act(.duplicate),
+            act(.copy_line),
+            act(.delete_line),
+            act(.cut_line),
+            act(.move_line_up),
+            act(.move_line_down),
+            act(.copy_line_up),
+            act(.copy_line_down),
+            act(.join_lines),
+            act(.insert_line_before),
+            act(.insert_line_after),
         }),
         sub("Goto", &.{
-            act("Go to Line", "Ctrl+L", .go_to_line),
-            act("Go to Matching Brace", "Ctrl+E", .go_to_matching_brace),
+            act(.go_to_line),
+            act(.go_to_matching_brace),
         }),
         sep,
-        act("Code Complete", "Ctrl+Space", .code_complete),
+        act(.code_complete),
         sep,
-        act("Toggle Comment", "Ctrl+/", .toggle_comment),
+        act(.toggle_comment),
     } },
     .{ .title = "F&ind", .entries = &.{
-        act("Find", "Ctrl+F", .find),
-        act("Find Next", "F3", .find_next),
-        act("Find Previous", "Shift+F3", .find_previous),
+        act(.find),
+        act(.find_next),
+        act(.find_previous),
         sep,
-        act("Replace", "Ctrl+H", .replace),
+        act(.replace),
         sep,
-        act("File Search", "Ctrl+Shift+F", .file_search),
+        act(.file_search),
     } },
     .{ .title = "&View", .entries = &.{
-        act("Hide SideBar", "Alt+0", .hide_sidebar),
+        act(.hide_sidebar),
         sub("Output Windows", &.{
-            act("Build Output", "Alt+1", .build_output),
-            act("Search Result", "Alt+2", .search_result),
+            act(.build_output),
+            act(.search_result),
         }),
         sep,
-        act("Navigate Backward", "Alt+Left", .navigate_backward),
-        act("Navigate Forward", "Alt+Right", .navigate_forward),
+        act(.navigate_backward),
+        act(.navigate_forward),
+        sep,
+        act(.options),
     } },
     .{ .title = "&Tools", .entries = &.{
-        act("Quick Open File", "Ctrl+P", .quick_open_file),
+        act(.quick_open_file),
     } },
     .{ .title = "&Build", .entries = &.{
-        act("Build Configuration...", "", .build_configuration),
+        act(.build_configuration),
         sep,
-        act("Stop Action", "F8", .stop_action),
-        act("Clear Output", "", .clear_output),
+        act(.stop_action),
+        act(.clear_output),
         sep,
-        act("Build", "Ctrl+B", .build),
-        act("Build and Run", "Ctrl+R", .build_and_run),
-        act("Test", "Ctrl+T", .@"test"),
+        act(.build),
+        act(.build_and_run),
+        act(.@"test"),
     } },
     .{ .title = "&Help", .entries = &.{
-        act("About zedit", "", .about),
+        act(.about),
     } },
 };
 
@@ -232,6 +176,7 @@ submenu_item: ?usize = null,
 disabled: std.EnumSet(Command) = .empty,
 /// Items shown with a check mark; set like `disabled`.
 checked: std.EnumSet(Command) = .empty,
+keymap: *const Keymap = &Keymap.default,
 
 pub fn active(self: MenuBar) bool {
     return self.state != .closed;
@@ -437,7 +382,7 @@ fn titleWidth(menu: Menu) u16 {
 
 /// Draws the bar on `bar` (one row) and the pulled-down menus over
 /// `screen`.
-pub fn draw(self: *MenuBar, bar: vaxis.Window, screen: vaxis.Window, theme: Theme) void {
+pub fn draw(self: *MenuBar, bar: vaxis.Window, screen: vaxis.Window, theme: Theme, arena: std.mem.Allocator) !void {
     bar.fill(.{ .style = theme.menu });
     for (menus, 0..) |menu, i| {
         const selected = self.state != .closed and i == self.menu;
@@ -464,26 +409,33 @@ pub fn draw(self: *MenuBar, bar: vaxis.Window, screen: vaxis.Window, theme: Them
     if (self.state != .open) return;
 
     const entries = menus[self.menu].entries;
-    const box = self.drawBox(screen, entries, @as(i17, titleColumn(self.menu)) - 1, 0, self.item, theme, self.submenu_item == null);
+    const box = try self.drawBox(screen, entries, @as(i17, titleColumn(self.menu)) - 1, 0, self.item, theme, self.submenu_item == null, arena);
     if (self.submenu_item) |submenu_item| {
         const submenu = entries[self.item].submenu;
-        const width = boxWidth(submenu.entries);
+        const width = try self.boxWidth(submenu.entries, arena);
         // To the right of the menu, or to its left without room there.
         var x: i17 = box.x + box.width - 1;
         if (x + width > screen.width) x = box.x - width + 1;
         // Its first item level with the item that opened it.
-        _ = self.drawBox(screen, submenu.entries, x, box.y + @as(i17, @intCast(self.item)), submenu_item, theme, true);
+        _ = try self.drawBox(screen, submenu.entries, x, box.y + @as(i17, @intCast(self.item)), submenu_item, theme, true, arena);
     }
 }
 
-fn boxWidth(entries: []const Entry) u16 {
+/// The first key of the command, as the menu shows it.
+fn shortcut(self: MenuBar, command: Command, arena: std.mem.Allocator) ![]const u8 {
+    const bindings = self.keymap.bindings.getPtrConst(command).slice();
+    if (bindings.len == 0) return "";
+    return std.fmt.allocPrint(arena, "{f}", .{bindings[0]});
+}
+
+fn boxWidth(self: MenuBar, entries: []const Entry, arena: std.mem.Allocator) !u16 {
     var labels: usize = 0;
     var shortcuts: usize = 0;
     for (entries) |entry| {
         switch (entry) {
             .action => |action| {
-                labels = @max(labels, vaxis.gwidth.gwidth(action.label, .unicode));
-                shortcuts = @max(shortcuts, action.shortcut.len);
+                labels = @max(labels, vaxis.gwidth.gwidth(action.command.label(), .unicode));
+                shortcuts = @max(shortcuts, vaxis.gwidth.gwidth(try self.shortcut(action.command, arena), .unicode));
             },
             .submenu => |submenu| labels = @max(labels, vaxis.gwidth.gwidth(submenu.label, .unicode) + 2),
             .separator => {},
@@ -496,8 +448,8 @@ fn boxWidth(entries: []const Entry) u16 {
 
 const Box = struct { x: i17, y: i17, width: u16 };
 
-fn drawBox(self: MenuBar, screen: vaxis.Window, entries: []const Entry, x_wanted: i17, y_wanted: i17, selected: usize, theme: Theme, focused: bool) Box {
-    const width = boxWidth(entries);
+fn drawBox(self: MenuBar, screen: vaxis.Window, entries: []const Entry, x_wanted: i17, y_wanted: i17, selected: usize, theme: Theme, focused: bool, arena: std.mem.Allocator) !Box {
+    const width = try self.boxWidth(entries, arena);
     const height: u16 = @intCast(entries.len + 2);
     var x = x_wanted;
     if (x + width > screen.width) x = @as(i17, screen.width) - width;
@@ -537,7 +489,7 @@ fn drawBox(self: MenuBar, screen: vaxis.Window, entries: []const Entry, x_wanted
                 }
                 _ = inner.printSegment(.{ .text = entry.label(), .style = style }, .{ .row_offset = row, .col_offset = 2, .wrap = .none });
                 const right: []const u8 = switch (entry) {
-                    .action => |action| action.shortcut,
+                    .action => |action| try self.shortcut(action.command, arena),
                     .submenu => "▸",
                     .separator => unreachable,
                 };

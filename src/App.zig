@@ -31,6 +31,9 @@ const BuildMenu = @import("BuildMenu.zig");
 const LspClient = @import("LspClient.zig");
 const Completion = @import("Completion.zig");
 const MenuBar = @import("MenuBar.zig");
+const Keymap = @import("Keymap.zig");
+const Settings = @import("Settings.zig");
+const OptionsDialog = @import("OptionsDialog.zig");
 const syntax = @import("syntax.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
@@ -114,6 +117,17 @@ lsp_clients: std.EnumArray(LspServer, LspClient),
 /// the folder opened last; owned.
 init_path: ?[]u8 = null,
 menu_bar: MenuBar = .{},
+keymap: Keymap = .default,
+editor_options: Settings.EditorOptions = .{},
+general_options: Settings.General = .{},
+output_options: Settings.Output = .{},
+options_dialog: OptionsDialog,
+/// Where the settings are kept; null without a home folder. Owned.
+settings_path: ?[]u8 = null,
+/// Build and run arguments by project; owned.
+project_args: std.ArrayList(ProjectArgs) = .empty,
+/// The project whose arguments the build popup holds; owned.
+build_project: ?[]u8 = null,
 /// The files Close All Files has yet to close; they are the first tabs.
 close_all_remaining: usize = 0,
 /// The tab Save All Files goes on with after a Save As.
@@ -207,6 +221,19 @@ const Location = struct {
     state: Editor.ViewState,
 };
 
+/// A project's build and run arguments, by the folder of its `build.zig`.
+const ProjectArgs = struct {
+    folder: []u8,
+    build_args: []u8,
+    run_args: []u8,
+
+    fn deinit(args: ProjectArgs, allocator: Allocator) void {
+        allocator.free(args.folder);
+        allocator.free(args.build_args);
+        allocator.free(args.run_args);
+    }
+};
+
 /// What a save started by closing or quitting continues with.
 const Then = enum { none, close, close_all, save_all, quit };
 
@@ -256,6 +283,7 @@ pub fn init(allocator: Allocator, io: std.Io) !App {
             .clangd = LspClient.init(allocator, io, "clangd"),
         }),
         .completion = Completion.init(allocator),
+        .options_dialog = OptionsDialog.init(allocator),
     };
     try app.editors.append(allocator, editor);
     app.output.print(.info, "F10 opens the menus. File > Open Folder adds a folder; Ctrl+O opens a file.", .{});
@@ -294,6 +322,11 @@ pub fn deinit(self: *App) void {
     if (self.init_path) |path| self.allocator.free(path);
     if (self.build_dir) |dir| self.allocator.free(dir);
     self.completion.deinit();
+    self.options_dialog.deinit();
+    if (self.settings_path) |path| self.allocator.free(path);
+    for (self.project_args.items) |args| args.deinit(self.allocator);
+    self.project_args.deinit(self.allocator);
+    if (self.build_project) |folder| self.allocator.free(folder);
     self.* = undefined;
 }
 
@@ -315,7 +348,10 @@ pub fn configureEditors(self: *App, clipboard: *Clipboard, width_method: text_la
     for (self.editors.items) |editor| {
         editor.clipboard = clipboard;
         editor.width_method = width_method;
+        editor.keymap = &self.keymap;
+        editor.options = &self.editor_options;
     }
+    self.menu_bar.keymap = &self.keymap;
 }
 
 /// Errors are reported in the output panel; the program keeps running.
@@ -336,7 +372,8 @@ pub fn afterEvent(self: *App) void {
     if (self.completion.visible) {
         const anchor = self.completion_items_anchor;
         if (self.focus != .editor or anchor == null or anchor.?.editor != self.editor or self.prompt != null or
-            self.path_prompt.visible or self.quick_open.visible or self.build_menu.visible or self.menu_bar.active())
+            self.path_prompt.visible or self.quick_open.visible or self.build_menu.visible or self.menu_bar.active() or
+            self.options_dialog.visible)
         {
             self.completion.hide();
         }
@@ -361,6 +398,12 @@ pub fn handlePaste(self: *App, text: []const u8) void {
         return;
     }
     self.quit_confirmation_pending = false;
+    if (self.options_dialog.visible) {
+        self.options_dialog.paste(text) catch |err| {
+            self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+        };
+        return;
+    }
     if (self.build_menu.visible) {
         self.build_menu.paste(text) catch |err| {
             self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
@@ -400,6 +443,17 @@ fn dispatchKey(self: *App, key: Key) !void {
             .none => {},
             .cancel => self.cancelPath(),
             .accept => try self.acceptPath(),
+        }
+        return;
+    }
+    if (self.options_dialog.visible) {
+        switch (try self.options_dialog.handleKey(key)) {
+            .none => {},
+            .close => self.options_dialog.hide(),
+            .apply => |apply| {
+                self.applyOptions(self.options_dialog.values);
+                if (apply.close) self.options_dialog.hide();
+            },
         }
         return;
     }
@@ -469,55 +523,12 @@ fn dispatchKey(self: *App, key: Key) !void {
             .pass => if (key.mods.ctrl or key.mods.alt) self.completion.hide(),
         }
     }
-    if (key.matches('q', .{ .ctrl = true })) return self.requestQuit();
-    self.quit_confirmation_pending = false;
-
-    // LiteIDE: SaveFileAs (QKeySequence::SaveAs), New (QKeySequence::New).
-    if (key.matches('s', .{ .ctrl = true, .shift = true })) return self.showSaveAs(self.editor, .none);
-    if (key.matches('s', .{ .ctrl = true })) return self.save();
-    if (key.matches('n', .{ .ctrl = true })) return self.showNewFile();
-    // LiteIDE: OpenFile (QKeySequence::Open).
-    if (key.matches('o', .{ .ctrl = true })) return self.showOpenFile();
-    // LiteIDE: CloseFile "Ctrl+W", GotoNextTab "Ctrl+Tab", GotoPreviusTab
-    // "Ctrl+Shift+Tab". Legacy terminals cannot send Ctrl+Tab; Alt+. and
-    // Alt+, do the same.
-    if (key.matches('w', .{ .ctrl = true })) return self.closeEditor(self.current);
-    // LiteIDE: Backward "Alt+Left", Forward "Alt+Right".
-    if (key.matches(Key.left, .{ .alt = true })) return self.goBack();
-    if (key.matches(Key.right, .{ .alt = true })) return self.goForward();
-    if (key.matches(Key.tab, .{ .ctrl = true }) or key.matches('.', .{ .alt = true })) return self.switchTab(true);
-    if (key.matches(Key.tab, .{ .ctrl = true, .shift = true }) or key.matches(',', .{ .alt = true })) return self.switchTab(false);
-    // LiteIDE gosrc.xml: Build "Ctrl+B;F7", BuildAndRun "Ctrl+R;Ctrl+F7"
-    // (killold), Test "Ctrl+T". Stop has no default key there.
-    if (key.matches('b', .{ .ctrl = true }) or key.matches(Key.f7, .{})) return self.startBuild(.build);
-    if (key.matches('r', .{ .ctrl = true }) or key.matches(Key.f7, .{ .ctrl = true })) return self.startBuild(.run);
-    if (key.matches('t', .{ .ctrl = true })) return self.startBuild(.@"test");
-    if (key.matches(Key.f8, .{})) return self.stopBuild();
-    if (key.matches(Key.f4, .{})) return self.jumpToProblem(true);
-    if (key.matches(Key.f4, .{ .shift = true })) return self.jumpToProblem(false);
-    // LiteIDE View > Hide SideBar.
-    if (key.matches('0', .{ .alt = true })) return self.toggleSideBar();
-    if (key.matches(Key.f6, .{})) {
-        self.focus = self.nextFocus();
-        return;
+    if (self.keymap.lookup(key, .global)) |command| {
+        // Pressed again, Exit stops a running build and quits.
+        if (command != .exit) self.quit_confirmation_pending = false;
+        return self.runCommand(command);
     }
-    // LiteIDE litefind: Find Ctrl+F, Find Next F3 (GNOME: Ctrl+G), Find
-    // Previous Shift+F3 (GNOME: Ctrl+Shift+G), Replace Ctrl+H (GNOME and
-    // Windows; legacy terminals send it as Backspace), Escape closes.
-    // LiteIDE liteeditor: Go to Line "Ctrl+L", through Quick Open.
-    // LiteIDE: QuickOpen "Ctrl+P"; Go to Line "Ctrl+L" is Quick Open with ':'.
-    if (key.matches('p', .{ .ctrl = true })) return self.showQuickOpen(.files);
-    if (key.matches('l', .{ .ctrl = true })) return self.showQuickOpen(.lines);
-    // LiteIDE File Search "Ctrl+Shift+F" (legacy terminals send it as
-    // Ctrl+F; Alt+2 then Alt+N reaches the form too).
-    if (key.matches('f', .{ .ctrl = true, .shift = true })) return self.showFileSearch();
-    // The output tool windows; LiteIDE numbers them by plugin load order.
-    if (key.matches('1', .{ .alt = true })) return self.showBottom(.output);
-    if (key.matches('2', .{ .alt = true })) return self.showBottom(.search);
-    if (key.matches('f', .{ .ctrl = true })) return self.showFind(false);
-    if (key.matches('h', .{ .ctrl = true })) return self.showFind(true);
-    if (key.matches(Key.f3, .{}) or key.matches('g', .{ .ctrl = true })) return self.findNext(false);
-    if (key.matches(Key.f3, .{ .shift = true }) or key.matches('g', .{ .ctrl = true, .shift = true })) return self.findNext(true);
+    self.quit_confirmation_pending = false;
     if (key.matches(Key.escape, .{}) and self.find.visible) return self.hideFind();
 
     switch (self.focus) {
@@ -526,9 +537,7 @@ fn dispatchKey(self: *App, key: Key) !void {
             .open_file => |path| _ = try self.openFile(path),
         },
         .editor => {
-            // LiteIDE: CodeComplete "Ctrl+Space"; legacy terminals send
-            // it as Ctrl+@.
-            if (key.matches(' ', .{ .ctrl = true }) or key.matches('@', .{ .ctrl = true })) return self.completeAtCursor(true);
+            if (self.keymap.lookup(key, .editor) == .code_complete) return self.completeAtCursor(true);
             try self.editor.handleKey(key);
             try self.completeAfterKey(key);
         },
@@ -600,9 +609,10 @@ fn updateMenuState(self: *App) void {
 
 /// Runs a menu item; editing items act on the editor as their keys do.
 fn runCommand(self: *App, command: MenuBar.Command) !void {
-    const ctrl: Key.Modifiers = .{ .ctrl = true };
-    const ctrl_shift: Key.Modifiers = .{ .ctrl = true, .shift = true };
-    const ctrl_alt: Key.Modifiers = .{ .ctrl = true, .alt = true };
+    if (command.scope() == .editor and command != .code_complete) {
+        self.focus = .editor;
+        return self.editor.runCommand(command);
+    }
     switch (command) {
         .new_file => try self.showNewFile(),
         .open_file => try self.showOpenFile(),
@@ -622,30 +632,11 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
         .close_all_folders => self.closeAllFolders(),
         .exit => self.requestQuit(),
 
-        .undo => try self.editorKey('z', ctrl),
-        .redo => try self.editorKey('y', ctrl),
-        .cut => try self.editorKey('x', ctrl),
-        .copy => try self.editorKey('c', ctrl),
-        .paste => try self.editorKey('v', ctrl),
-        .select_all => try self.editorKey('a', ctrl),
-        .duplicate => try self.editorKey('d', ctrl_shift),
-        .copy_line => try self.editorKey(Key.insert, ctrl),
-        .delete_line => try self.editorKey('k', ctrl_shift),
-        .cut_line => try self.editorKey(Key.delete, .{ .shift = true }),
-        .move_line_up => try self.editorKey(Key.up, ctrl_shift),
-        .move_line_down => try self.editorKey(Key.down, ctrl_shift),
-        .copy_line_up => try self.editorKey(Key.up, ctrl_alt),
-        .copy_line_down => try self.editorKey(Key.down, ctrl_alt),
-        .join_lines => try self.editorKey('j', ctrl),
-        .insert_line_before => try self.editorKey(Key.enter, ctrl_shift),
-        .insert_line_after => try self.editorKey(Key.enter, ctrl),
         .go_to_line => try self.showQuickOpen(.lines),
-        .go_to_matching_brace => try self.editorKey('e', ctrl),
         .code_complete => {
             self.focus = .editor;
             try self.completeAtCursor(true);
         },
-        .toggle_comment => try self.editorKey('/', ctrl),
 
         .find => try self.showFind(false),
         .find_next => try self.findNext(false),
@@ -658,6 +649,17 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
         .search_result => self.showBottom(.search),
         .navigate_backward => try self.goBack(),
         .navigate_forward => try self.goForward(),
+        .next_tab => self.switchTab(true),
+        .previous_tab => self.switchTab(false),
+        .next_panel => self.focus = self.nextFocus(),
+        .options => self.options_dialog.show(.{
+            .editor = self.editor_options,
+            .general = self.general_options,
+            .output = self.output_options,
+            .keymap = self.keymap,
+        }),
+        .next_error => try self.jumpToProblem(true),
+        .previous_error => try self.jumpToProblem(false),
 
         .quick_open_file => try self.showQuickOpen(.files),
 
@@ -669,12 +671,184 @@ fn runCommand(self: *App, command: MenuBar.Command) !void {
         .@"test" => try self.startBuild(.@"test"),
 
         .about => self.prompt = .about,
+        .undo,
+        .redo,
+        .cut,
+        .copy,
+        .paste,
+        .select_all,
+        .duplicate,
+        .copy_line,
+        .delete_line,
+        .cut_line,
+        .move_line_up,
+        .move_line_down,
+        .copy_line_up,
+        .copy_line_down,
+        .join_lines,
+        .insert_line_before,
+        .insert_line_after,
+        .go_to_matching_brace,
+        .toggle_comment,
+        => unreachable,
     }
 }
 
-fn editorKey(self: *App, codepoint: u21, mods: Key.Modifiers) !void {
-    self.focus = .editor;
-    try self.editor.handleKey(.{ .codepoint = codepoint, .mods = mods });
+fn setCompletionOptions(self: *App) void {
+    self.completion.fuzzy = self.editor_options.completion_fuzzy;
+    self.completion.case_sensitive = self.editor_options.completion_case_sensitive;
+}
+
+/// OK and Apply in View > Options; the settings are saved at once.
+fn applyOptions(self: *App, values: OptionsDialog.Values) void {
+    self.editor_options = values.editor;
+    self.general_options = values.general;
+    self.output_options = values.output;
+    self.keymap = values.keymap;
+    self.saveSettings() catch |err| {
+        self.output.print(.err, "Saving the settings to {s} failed: {s}", .{ self.settings_path orelse "", @errorName(err) });
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+/// Reads the settings file, if there is one; problems are reported and
+/// the defaults kept.
+pub fn loadSettings(self: *App, xdg_config_home: ?[]const u8, home: ?[]const u8) !void {
+    self.settings_path = try Settings.path(self.allocator, xdg_config_home, home);
+    const path = self.settings_path orelse return;
+    const parsed = Settings.load(self.allocator, self.io, path) catch |err| {
+        self.output.print(.err, "Reading the settings from {s} failed: {s}; using the defaults.", .{ path, @errorName(err) });
+        return;
+    } orelse return;
+    defer parsed.deinit();
+    const stored = parsed.value;
+    self.editor_options = stored.editor;
+    self.general_options = stored.general;
+    self.output_options = stored.output;
+    self.find.match_word = stored.find.match_word;
+    self.find.match_case = stored.find.match_case;
+    self.find.regex = stored.find.regex;
+    self.find.wrap_around = stored.find.wrap_around;
+    self.search_panel.match_word = stored.file_search.match_word;
+    self.search_panel.match_case = stored.file_search.match_case;
+    self.search_panel.regex = stored.file_search.regex;
+    self.search_panel.sub_dirs = stored.file_search.sub_dirs;
+    self.search_panel.auto_switch = stored.file_search.auto_switch;
+    for (stored.build) |args| {
+        const folder = try self.allocator.dupe(u8, args.folder);
+        errdefer self.allocator.free(folder);
+        const build_args = try self.allocator.dupe(u8, args.build_args);
+        errdefer self.allocator.free(build_args);
+        const run_args = try self.allocator.dupe(u8, args.run_args);
+        errdefer self.allocator.free(run_args);
+        try self.project_args.append(self.allocator, .{ .folder = folder, .build_args = build_args, .run_args = run_args });
+    }
+    var invalid: std.ArrayList(u8) = .empty;
+    defer invalid.deinit(self.allocator);
+    try Settings.applyKeys(&self.keymap, stored.keys, &invalid, self.allocator);
+    if (invalid.items.len > 0) self.output.print(.warning, "Unreadable keys for {s}; their default keys are used.", .{invalid.items});
+}
+
+/// Writes everything View > Options sets and what zedit remembers.
+pub fn saveSettings(self: *App) !void {
+    const path = self.settings_path orelse return;
+    try self.storeBuildArgs();
+    var arena_state: std.heap.ArenaAllocator = .init(self.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const build = try arena.alloc(Settings.BuildArgs, self.project_args.items.len);
+    for (self.project_args.items, build) |args, *out| {
+        out.* = .{ .folder = args.folder, .build_args = args.build_args, .run_args = args.run_args };
+    }
+    try Settings.save(self.allocator, self.io, path, .{
+        .editor = self.editor_options,
+        .general = self.general_options,
+        .output = self.output_options,
+        .find = .{
+            .match_word = self.find.match_word,
+            .match_case = self.find.match_case,
+            .regex = self.find.regex,
+            .wrap_around = self.find.wrap_around,
+        },
+        .file_search = .{
+            .match_word = self.search_panel.match_word,
+            .match_case = self.search_panel.match_case,
+            .regex = self.search_panel.regex,
+            .sub_dirs = self.search_panel.sub_dirs,
+            .auto_switch = self.search_panel.auto_switch,
+        },
+        .build = build,
+        .keys = try Settings.changedKeys(arena, &self.keymap),
+    });
+}
+
+/// The project a folder belongs to: the nearest folder upward with a
+/// `build.zig`, as `zig build` finds it, else the folder itself. Owned.
+fn projectOf(self: *App, folder: []const u8) ![]u8 {
+    const real = try std.Io.Dir.cwd().realPathFileAlloc(self.io, folder, self.allocator);
+    defer self.allocator.free(real);
+    var dir: []const u8 = real;
+    while (true) {
+        const build_file = try std.fs.path.join(self.allocator, &.{ dir, "build.zig" });
+        defer self.allocator.free(build_file);
+        if (std.Io.Dir.cwd().statFile(self.io, build_file, .{})) |_| {
+            return self.allocator.dupe(u8, dir);
+        } else |_| {}
+        dir = std.fs.path.dirname(dir) orelse break;
+    }
+    return self.allocator.dupe(u8, real);
+}
+
+/// Gives the build popup the arguments of the project `folder` belongs
+/// to, keeping the previous project's.
+fn selectBuildProject(self: *App, folder: []const u8) !void {
+    const project = try self.projectOf(folder);
+    if (self.build_project) |current| if (std.mem.eql(u8, current, project)) {
+        self.allocator.free(project);
+        return;
+    };
+    try self.storeBuildArgs();
+    if (self.build_project) |old| self.allocator.free(old);
+    self.build_project = project;
+    var build_args: []const u8 = "";
+    var run_args: []const u8 = "";
+    for (self.project_args.items) |args| {
+        if (std.mem.eql(u8, args.folder, project)) {
+            build_args = args.build_args;
+            run_args = args.run_args;
+        }
+    }
+    _ = try self.build_menu.build_args.setText(build_args);
+    _ = try self.build_menu.run_args.setText(run_args);
+}
+
+/// Keeps the popup's arguments under the current project.
+fn storeBuildArgs(self: *App) !void {
+    const project = self.build_project orelse return;
+    const build_args = self.build_menu.build_args.value();
+    const run_args = self.build_menu.run_args.value();
+    for (self.project_args.items) |*args| {
+        if (!std.mem.eql(u8, args.folder, project)) continue;
+        const new_build = try self.allocator.dupe(u8, build_args);
+        errdefer self.allocator.free(new_build);
+        const new_run = try self.allocator.dupe(u8, run_args);
+        self.allocator.free(args.build_args);
+        self.allocator.free(args.run_args);
+        args.build_args = new_build;
+        args.run_args = new_run;
+        return;
+    }
+    if (build_args.len == 0 and run_args.len == 0) return;
+    const folder = try self.allocator.dupe(u8, project);
+    errdefer self.allocator.free(folder);
+    const new_build = try self.allocator.dupe(u8, build_args);
+    errdefer self.allocator.free(new_build);
+    const new_run = try self.allocator.dupe(u8, run_args);
+    errdefer self.allocator.free(new_run);
+    try self.project_args.append(self.allocator, .{ .folder = folder, .build_args = new_build, .run_args = new_run });
 }
 
 /// View > Hide SideBar.
@@ -892,6 +1066,8 @@ fn newEditor(self: *App) !*Editor {
     editor.* = try Editor.init(self.allocator);
     editor.clipboard = self.editor_clipboard;
     editor.width_method = self.editor_width_method;
+    editor.keymap = &self.keymap;
+    editor.options = &self.editor_options;
     return editor;
 }
 
@@ -1137,7 +1313,8 @@ fn checkDiskChanges(self: *App) !void {
         const editor = self.editorWithPath(path) orelse continue;
         const stat = std.Io.Dir.cwd().statFile(self.io, path, .{}) catch |err| switch (err) {
             error.FileNotFound => {
-                if (self.close_all) {
+                // FileManager: with auto reload, only a modified file asks.
+                if (self.close_all or (self.general_options.auto_reload and !editor.modified)) {
                     try self.closeDeletedEditor(editor);
                 } else {
                     self.setCurrent(std.mem.indexOfScalar(*Editor, self.editors.items, editor).?);
@@ -1158,7 +1335,7 @@ fn checkDiskChanges(self: *App) !void {
             } else |_| {}
         }
         if (stat.mtime.nanoseconds <= disk.mtime) continue;
-        if (self.reload_all) {
+        if (self.reload_all or (self.general_options.auto_reload and !editor.modified)) {
             self.reloadEditor(editor);
         } else {
             self.setCurrent(std.mem.indexOfScalar(*Editor, self.editors.items, editor).?);
@@ -1743,8 +1920,7 @@ fn completeAfterKey(self: *App, key: Key) !void {
     const has_modifier = (key.mods.alt or key.mods.super or key.mods.meta or key.mods.hyper) and !ends_with_dot;
     const end_of_word = "~!@#$%^&*()+{}|\"<>?,/;'[]\\-=";
     const ends_word = std.mem.indexOfScalar(u8, end_of_word, text[text.len - 1]) != null;
-    // The minimum prefix length is LiteIDE's default, 1.
-    if (has_modifier or (prefix.text.len < 1 and !ends_with_dot) or ends_word) return self.completion.hide();
+    if (has_modifier or (prefix.text.len < self.editor_options.completion_prefix_length and !ends_with_dot) or ends_word) return self.completion.hide();
     try self.completeAtCursor(false);
 }
 
@@ -1764,6 +1940,7 @@ fn completeAtCursor(self: *App, force: bool) !void {
     const word = prefix.text[qualifier_end..];
     if (!force and !self.completion.incomplete) {
         if (self.completion_items_anchor) |items_anchor| if (items_anchor.eql(anchor)) {
+            self.setCompletionOptions();
             return self.completion.filter(word);
         };
     }
@@ -1807,6 +1984,7 @@ fn completionAnswered(self: *App, generation: u64, result: std.json.Value) !void
     if (prefix.start + qualifier_end != anchor.start) return;
     try self.completion.setItems(result, anchor.member);
     self.completion_items_anchor = anchor;
+    self.setCompletionOptions();
     try self.completion.filter(prefix.text[qualifier_end..]);
 }
 
@@ -1881,7 +2059,7 @@ fn acceptCompletion(self: *App) !void {
 fn startBuild(self: *App, command: BuildCommand) !void {
     // LiteBuild shows its output window.
     self.bottom = .output;
-    self.output.clear();
+    if (self.output_options.auto_clear) self.output.clear();
     if (self.runner.running) {
         if (command != .run) {
             self.output.print(.err, "A process is currently running.  Stop the current action first.", .{});
@@ -1902,6 +2080,7 @@ fn launch(self: *App, command: BuildCommand) !void {
         self.output.print(.err, "Open a file of the project to build it.", .{});
         return;
     };
+    try self.selectBuildProject(folder);
     // Build what is on screen, not what was last saved.
     if (self.editor.modified and self.editor.path != null) try self.save();
 
@@ -1957,6 +2136,7 @@ fn showBuildMenu(self: *App) !void {
         self.bottom = .output;
         return;
     };
+    try self.selectBuildProject(folder);
     try self.build_menu.show(folder);
 }
 
@@ -2069,7 +2249,7 @@ pub fn draw(self: *App, screen: vaxis.Window, arena: Allocator) !void {
     const win = screen.child(.{ .y_off = 1, .height = screen.height - 1 });
     try self.drawBody(win, arena);
     self.updateMenuState();
-    self.menu_bar.draw(screen.child(.{ .height = 1 }), screen.child(.{ .y_off = 1, .height = screen.height -| 2 }), self.theme);
+    try self.menu_bar.draw(screen.child(.{ .height = 1 }), screen.child(.{ .y_off = 1, .height = screen.height -| 2 }), self.theme, arena);
     // A message box stays over the menus.
     if (self.prompt) |prompt| try self.drawPrompt(win.child(.{ .height = win.height -| 1 }), prompt, arena);
 }
@@ -2125,6 +2305,7 @@ fn drawBody(self: *App, win: vaxis.Window, arena: Allocator) !void {
     // Dialogs and message boxes are centered on the screen.
     const screen = win.child(.{ .height = content_height });
     if (self.build_menu.visible) try self.build_menu.draw(screen, self.theme, arena);
+    if (self.options_dialog.visible) try self.options_dialog.draw(screen, self.theme, arena);
     if (self.path_prompt.visible) self.path_prompt.draw(screen, self.theme);
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
@@ -2250,16 +2431,27 @@ fn drawStatusBar(self: *App, win: vaxis.Window, arena: Allocator) !void {
     });
     _ = win.printSegment(.{ .text = left, .style = self.theme.status_bar }, .{ .wrap = .none });
 
-    // Longest hint list that fits.
-    const hint_options = [_][]const u8{
-        "^B/F7 build  ^R build+run  ^T test  F8 stop  F4 next error  ^F find  F6 panel  ^S save  ^Q quit ",
-        "^B build  ^R build+run  ^T test  F8 stop  ^F find  F6 panel  ^S save  ^Q quit ",
-        "^B/^R/^T build/run/test  F6 panel  ^Q quit ",
+    // The longest hint list that fits, with the keys bound now.
+    const Hint = struct { command: Keymap.Command, text: []const u8 };
+    const hint_lists = [_][]const Hint{
+        &.{ .{ .command = .build, .text = "build" }, .{ .command = .build_and_run, .text = "build+run" }, .{ .command = .@"test", .text = "test" }, .{ .command = .stop_action, .text = "stop" }, .{ .command = .next_error, .text = "next error" }, .{ .command = .find, .text = "find" }, .{ .command = .next_panel, .text = "panel" }, .{ .command = .save, .text = "save" }, .{ .command = .exit, .text = "quit" } },
+        &.{ .{ .command = .build, .text = "build" }, .{ .command = .build_and_run, .text = "build+run" }, .{ .command = .@"test", .text = "test" }, .{ .command = .stop_action, .text = "stop" }, .{ .command = .find, .text = "find" }, .{ .command = .next_panel, .text = "panel" }, .{ .command = .exit, .text = "quit" } },
+        &.{ .{ .command = .build, .text = "build" }, .{ .command = .next_panel, .text = "panel" }, .{ .command = .exit, .text = "quit" } },
     };
-    for (hint_options) |hints| {
-        if (win.width >= left.len + hints.len + 2) {
-            _ = win.printSegment(.{ .text = hints, .style = self.theme.status_bar }, .{
-                .col_offset = @intCast(win.width - hints.len),
+    for (hint_lists) |list| {
+        var hints: std.ArrayList(u8) = .empty;
+        for (list) |hint| {
+            const bindings = self.keymap.bindings.getPtrConst(hint.command).slice();
+            if (bindings.len == 0) continue;
+            const key = try std.fmt.allocPrint(arena, "{f}", .{bindings[0]});
+            // "Ctrl+B" as "^B", as terminals show it.
+            const short = if (std.mem.startsWith(u8, key, "Ctrl+")) try std.fmt.allocPrint(arena, "^{s}", .{key[5..]}) else key;
+            try hints.print(arena, "{s} {s}  ", .{ short, hint.text });
+        }
+        const text = std.mem.trimEnd(u8, hints.items, " ");
+        if (win.width >= left.len + text.len + 3) {
+            _ = win.printSegment(.{ .text = text, .style = self.theme.status_bar }, .{
+                .col_offset = @intCast(win.width - text.len - 1),
                 .wrap = .none,
             });
             break;

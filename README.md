@@ -35,6 +35,10 @@ language is shown without colors.
 
 ## Keys
 
+These are the default keys. The keys of every menu command (and of the
+tab, panel and error commands) can be changed in View > Options >
+Keyboard.
+
 | Key | Where | Action |
 |---|---|---|
 | F10 | anywhere | select the menu bar |
@@ -42,6 +46,10 @@ language is shown without colors.
 | ← → | menu bar | previous / next menu |
 | ↑ ↓ Home End, a letter | menu | choose an item; a letter selects the next item starting with it |
 | Enter, → / Escape, ← | menu | run the item or open its submenu / go back one level |
+| Tab / Shift+Tab | Options | move between the pages, the options and the buttons |
+| ↑ ↓ PgUp PgDn Home End | Options | choose a page, an option or a command |
+| Space, Enter / Enter | Options | toggle a check box / edit a number or a command's keys (Enter keeps, Escape drops) |
+| Escape | Options | close without applying (Cancel) |
 | F6 | anywhere | move the focus to the next panel |
 | Alt+0 | anywhere | hide / show the folder view |
 | Ctrl+B, F7 | anywhere | `zig build` |
@@ -129,13 +137,17 @@ language is shown without colors.
   after a line ending in `{` or `(`, and Enter between `{}` or `()` puts the
   closing bracket on its own line.
 - **Code completion:** the items come from the language server. The popup
-  opens as a word or a `.` is typed outside strings and comments, and
+  opens as a word (of at least the prefix length set in the options) or a
+  `.` is typed outside strings and comments, and
   closes on a character that ends a word, on keys without text and on
   Ctrl with a letter; Ctrl+Space opens it by hand. Items are filtered as
   the word grows (asking the server again when it said its list was
-  incomplete): each typed character must follow in order, separated only
-  by letters, digits and `_`, case ignored; at the start of the item, or
-  anywhere after a `.`. Items that continue the word come first, then
+  incomplete): with fuzzy completion, each typed character must follow in
+  order, separated only by letters, digits and `_`, case ignored; at the
+  start of the item, or anywhere after a `.`. Without it, the item must
+  start with the word, where each later character may also start a later
+  part of a camelCase or snake_case name; case sensitive completion makes
+  the case count there. Items that continue the word come first, then
   alphabetical order with numbers compared by value. The first item
   starting with the word is selected; the popup closes when it equals the
   word. A function is inserted with `()`, the cursor between them unless
@@ -181,6 +193,23 @@ language is shown without colors.
   no folder open, the build items for an untitled file and Stop Action
   while nothing runs. Hide SideBar and the shown output window are checked.
   Running an editing item works as its key does in the editor.
+- **Options:** View > Options has four pages. General: reload or close
+  files without unsaved changes when another program changes or deletes
+  them, without asking. Editor: which of `{}`, `()`, `[]`, `''` and `""`
+  are paired automatically, automatic indentation (off, Enter inserts a
+  plain line break), fuzzy and case sensitive code completion, the
+  completion prefix length, and line numbers. Build: whether the output is
+  cleared before each command. Keyboard: every command with its keys,
+  written as `Ctrl+Shift+B` and separated by `;` (up to four); changed keys
+  are bold, a key another command has is reported, Reset restores the
+  selected command's keys and Reset All all of them. OK and Apply take
+  effect at once; Cancel and Escape drop the changes.
+- **Remembered settings:** the options, the find panel's and File
+  Search's check boxes and each project's build and run arguments (by the
+  folder of its `build.zig`) are kept in `$XDG_CONFIG_HOME/zedit/
+  settings.json` (else `~/.config/zedit/settings.json`), written when the
+  options are applied and when zedit quits. A file that cannot be read is
+  reported and the defaults used.
 - **Folders:** zedit starts with no folder open. File > Open Folder adds a
   folder through a popup, starting in the home folder and then in the
   parent of the folder added last; a folder already open is not added
@@ -302,8 +331,8 @@ language is shown without colors.
 - **Editing:** Ctrl+Shift+Enter on the first line inserts an empty line above
   instead of below.
 - **Menus:** there are no Recent and Debug menus, and no items for windows,
-  projects, printing, folding, case conversion, tab conversion, editor
-  settings or Quick Open's other modes. Close Folder is in the File menu
+  projects, printing, folding, case conversion, tab conversion, the Edit >
+  Settings submenu or Quick Open's other modes. Close Folder is in the File menu
   instead of the folder view's context menu. A letter selects items by
   their first letter instead of an underlined one.
 - **Folders:** zedit starts empty instead of restoring the last session's
@@ -314,8 +343,11 @@ language is shown without colors.
 - **Dialogs:** New File, Open File, Open Folder and Save As ask for a path
   in a popup. With no file open, New File starts in the first open folder
   instead of the home folder. There are no file templates.
-- **Settings:** find and File Search options and the build arguments last
-  for the session only.
+- **Options:** only the options above are there; fonts, themes, tab widths
+  per file type, sessions and the other plugins' pages are not. The
+  Keyboard page has no import, export or "hide standard commands", and the
+  keys of panel-local actions (such as the find panel's Alt keys) cannot be
+  changed.
 - **Building:** the build popup takes the place of the Build Configuration
   dialog and lists the steps from the project's `build.zig` instead of a
   build definition file; only the build and run arguments can be
@@ -345,8 +377,7 @@ language is shown without colors.
 - **Syntax highlighting:** colors come from language servers instead of
   Kate syntax definitions, so a language has no colors without its server.
 - **Watching files:** paths are checked every half second rather than
-  reported by the system, and the option to reload unmodified files without
-  asking is not there.
+  reported by the system.
 
 ## Roadmap
 
@@ -363,4 +394,4 @@ language is shown without colors.
 - [x] Refresh the folder view; detect files changed on disk
 - [x] Save As / new file
 - [x] Menu bar; opening several folders
-- [ ] Settings in the menus (no configuration files to edit)
+- [x] Settings and keys in View > Options (no configuration files to edit)

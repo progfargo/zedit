@@ -14,6 +14,8 @@ const syntax = @import("syntax.zig");
 const Clipboard = @import("Clipboard.zig");
 const UndoStack = @import("UndoStack.zig");
 const search = @import("search.zig");
+const Keymap = @import("Keymap.zig");
+const Settings = @import("Settings.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -73,6 +75,10 @@ goal_column: ?usize = null,
 anchor: ?Pos = null,
 /// Shared with the other panels; null in tests that do not need it.
 clipboard: ?*Clipboard = null,
+/// The keys of the editor's commands; set by the owner.
+keymap: *const Keymap = &Keymap.default,
+/// View > Options > Editor; set by the owner.
+options: *const Settings.EditorOptions = &Settings.EditorOptions.default,
 /// Set while the find panel is open: its matches are marked.
 find_marks: ?*search.Finder = null,
 
@@ -403,19 +409,67 @@ fn detectIndent(rope: Rope, path: []const u8) Indent {
 /// QPlainTextEdit defaults it inherits. Each key is one undo step (see
 /// UndoStack for how plain typing merges).
 pub fn handleKey(self: *Editor, key: Key) !void {
-    // Any key ends the pair the previous key inserted.
-    const brace = self.last_brace;
-    self.last_brace = null;
-    self.brace_before_key = if (brace) |b| (if (b.offset == self.cursorOffset()) b else null) else null;
-    if (key.matches('z', .{ .ctrl = true })) return self.undoRedo(.undo);
-    if (key.matches('y', .{ .ctrl = true }) or key.matches('z', .{ .ctrl = true, .shift = true })) return self.undoRedo(.redo);
-
+    if (self.keymap.lookup(key, .editor)) |command| {
+        // Code Complete belongs to the owner of the popup.
+        if (command != .code_complete) return self.runCommand(command);
+    }
+    self.startKey();
     self.beginAction();
     self.dispatchKey(key) catch |err| {
         self.endAction() catch {};
         return err;
     };
     try self.endAction();
+}
+
+/// Any key ends the pair the previous key inserted.
+fn startKey(self: *Editor) void {
+    const brace = self.last_brace;
+    self.last_brace = null;
+    self.brace_before_key = if (brace) |b| (if (b.offset == self.cursorOffset()) b else null) else null;
+}
+
+/// Runs one of the editor's commands, as its key or menu item does.
+pub fn runCommand(self: *Editor, command: Keymap.Command) !void {
+    self.startKey();
+    switch (command) {
+        .undo => return self.undoRedo(.undo),
+        .redo => return self.undoRedo(.redo),
+        else => {},
+    }
+    self.beginAction();
+    self.runEditCommand(command) catch |err| {
+        self.endAction() catch {};
+        return err;
+    };
+    try self.endAction();
+}
+
+fn runEditCommand(self: *Editor, command: Keymap.Command) !void {
+    self.follow_cursor = true;
+    switch (command) {
+        .copy => try self.copy(),
+        .cut => {
+            self.undo.setMode(.plain);
+            try self.cut();
+        },
+        .paste => try self.pasteClipboard(),
+        .copy_line => try self.copyLineToClipboard(),
+        .cut_line => try self.cutLine(),
+        .select_all => self.selectAll(),
+        .move_line_up => try self.moveLines(.up),
+        .move_line_down => try self.moveLines(.down),
+        .copy_line_up => try self.copyLines(.up),
+        .copy_line_down => try self.copyLines(.down),
+        .delete_line => try self.deleteLine(),
+        .duplicate => try self.duplicate(),
+        .join_lines => try self.joinLines(),
+        .go_to_matching_brace => try self.gotoMatchBrace(),
+        .toggle_comment => try self.toggleComment(),
+        .insert_line_after => try self.insertLineAfter(),
+        .insert_line_before => try self.insertLineBefore(),
+        else => {},
+    }
 }
 
 fn beginAction(self: *Editor) void {
@@ -774,8 +828,6 @@ fn dispatchKey(self: *Editor, key: Key) !void {
     const none: Key.Modifiers = .{};
     const shift: Key.Modifiers = .{ .shift = true };
     const ctrl: Key.Modifiers = .{ .ctrl = true };
-    const ctrl_shift: Key.Modifiers = .{ .ctrl = true, .shift = true };
-    const ctrl_alt: Key.Modifiers = .{ .ctrl = true, .alt = true };
 
     if (key.matchesAny(&up_keys, ctrl)) return self.scrollBy(-1);
     if (key.matchesAny(&down_keys, ctrl)) return self.scrollBy(1);
@@ -783,28 +835,6 @@ fn dispatchKey(self: *Editor, key: Key) !void {
     if (key.matchesAny(&page_down_keys, ctrl)) return self.scrollBy(@intCast(self.view_height));
     self.follow_cursor = true;
 
-    if (key.matches('c', ctrl)) return self.copy();
-    if (key.matches('x', ctrl)) {
-        self.undo.setMode(.plain);
-        return self.cut();
-    }
-    if (key.matches('v', ctrl) or key.matchesAny(&insert_keys, shift)) return self.pasteClipboard();
-    if (key.matchesAny(&insert_keys, ctrl)) return self.copyLineToClipboard();
-    if (key.matchesAny(&delete_keys, shift)) return self.cutLine();
-    if (key.matches('a', ctrl)) return self.selectAll();
-
-    if (key.matchesAny(&up_keys, ctrl_shift)) return self.moveLines(.up);
-    if (key.matchesAny(&down_keys, ctrl_shift)) return self.moveLines(.down);
-    if (key.matchesAny(&up_keys, ctrl_alt)) return self.copyLines(.up);
-    if (key.matchesAny(&down_keys, ctrl_alt)) return self.copyLines(.down);
-    if (key.matches('k', ctrl_shift)) return self.deleteLine();
-    if (key.matches('d', ctrl_shift)) return self.duplicate();
-    if (key.matches('j', ctrl)) return self.joinLines();
-    if (key.matches('e', ctrl)) return self.gotoMatchBrace();
-    // Legacy terminals send Ctrl+/ as 0x1f.
-    if (key.matches('/', ctrl) or (key.codepoint == 0x1f and key.mods.eql(none))) return self.toggleComment();
-    if (key.matchesAny(&enter_keys, ctrl)) return self.insertLineAfter();
-    if (key.matchesAny(&enter_keys, ctrl_shift)) return self.insertLineBefore();
     if (key.matches(Key.backspace, ctrl)) {
         self.undo.setMode(.plain);
         return self.deleteWordBackward();
@@ -944,7 +974,7 @@ fn stepRight(self: *Editor) void {
 }
 
 fn closingFor(self: *Editor, char: u8) ?u8 {
-    _ = self;
+    if (!self.options.auto_braces.allows(char)) return null;
     return switch (char) {
         '{' => '}',
         '(' => ')',
@@ -1982,6 +2012,14 @@ fn indentSelection(self: *Editor, indent: bool) !void {
 /// cursor (rounded down to whole units), one more unit after a line ending
 /// in '{' or '(', and Enter between "{}" or "()" opens an indented empty line.
 fn insertNewline(self: *Editor) !void {
+    // Without automatic indentation, a plain line break.
+    if (!self.options.auto_indent) {
+        try self.insertAt(self.cursorOffset(), self.line_ending.bytes());
+        self.row += 1;
+        self.col = 0;
+        self.markModified();
+        return;
+    }
     const line = try self.loadLine(self.row);
     const pos = self.col;
     var tabs: usize = 0;
@@ -2562,7 +2600,7 @@ pub fn cursorColumn(self: *Editor) !usize {
 /// pointers to the text of each cell.
 pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, focused: bool) !void {
     const line_count = self.rope.lineCount();
-    const gutter_width: u16 = @intCast(countDigits(line_count) + 1);
+    const gutter_width: u16 = if (self.options.line_numbers) @intCast(countDigits(line_count) + 1) else 0;
     if (win.width <= gutter_width or win.height == 0) return;
     const text_width = win.width - gutter_width;
     self.view_height = win.height;
@@ -2580,12 +2618,14 @@ pub fn draw(self: *Editor, win: vaxis.Window, arena: Allocator, theme: Theme, fo
         const row = self.scroll_row + screen_row;
         if (row >= line_count) break;
 
-        const number = try std.fmt.allocPrint(arena, "{d}", .{row + 1});
-        _ = win.printSegment(.{ .text = number, .style = theme.line_number }, .{
-            .row_offset = screen_row,
-            .col_offset = gutter_width - 1 - @as(u16, @intCast(number.len)),
-            .wrap = .none,
-        });
+        if (gutter_width > 0) {
+            const number = try std.fmt.allocPrint(arena, "{d}", .{row + 1});
+            _ = win.printSegment(.{ .text = number, .style = theme.line_number }, .{
+                .row_offset = screen_row,
+                .col_offset = gutter_width - 1 - @as(u16, @intCast(number.len)),
+                .wrap = .none,
+            });
+        }
 
         var line: std.ArrayList(u8) = .empty;
         try self.rope.appendRange(arena, self.rope.lineStart(row), self.contentEnd(row), &line);

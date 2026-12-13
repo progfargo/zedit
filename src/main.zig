@@ -41,6 +41,10 @@ pub fn main(init: std.process.Init) !void {
     var app = try App.init(gpa, io);
     defer app.deinit();
     app.home_dir = init.environ_map.get(if (@import("builtin").os.tag == .windows) "USERPROFILE" else "HOME") orelse "";
+    try app.loadSettings(init.environ_map.get("XDG_CONFIG_HOME"), if (app.home_dir.len > 0) app.home_dir else null);
+    // Reported once the terminal is back to normal.
+    var settings_error: ?anyerror = null;
+    defer if (settings_error) |err| std.debug.print("zedit: saving the settings to {s} failed: {s}\n", .{ app.settings_path orelse "", @errorName(err) });
     // As LiteIDE's arguments: folders go to the folder view, files open.
     for (args[1..]) |arg| {
         const stat = std.Io.Dir.cwd().statFile(io, arg, .{}) catch |err| {
@@ -78,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
     app.quick_open.setClipboard(&app.clipboard);
     app.path_prompt.setClipboard(&app.clipboard);
     app.build_menu.setClipboard(&app.clipboard);
+    app.options_dialog.setClipboard(&app.clipboard);
     defer app.shutdown();
     app.afterEvent();
 
@@ -96,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
     app.quick_open.input.width_method = vx.caps.unicode;
     app.quick_open.width_method = vx.caps.unicode;
     app.path_prompt.input.width_method = vx.caps.unicode;
+    app.options_dialog.input.width_method = vx.caps.unicode;
     app.search_panel.setWidthMethod(vx.caps.unicode);
 
     var frame_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -124,6 +130,9 @@ pub fn main(init: std.process.Init) !void {
         try app.draw(win, frame_arena.allocator());
         try vx.render(tty.writer());
     }
+    app.saveSettings() catch |err| {
+        settings_error = err;
+    };
 }
 
 test {
@@ -141,6 +150,9 @@ test {
     _ = @import("LspClient.zig");
     _ = @import("Completion.zig");
     _ = @import("MenuBar.zig");
+    _ = @import("Keymap.zig");
+    _ = @import("Settings.zig");
+    _ = @import("OptionsDialog.zig");
     _ = @import("LineEdit.zig");
     _ = @import("FindPanel.zig");
     _ = @import("QuickOpen.zig");
