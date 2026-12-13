@@ -199,7 +199,9 @@ Keyboard.
   Running an editing item works as its key does in the editor.
 - **Options:** View > Options has these pages. General: reload or close
   files without unsaved changes when another program changes or deletes
-  them, without asking. Editor: which of `{}`, `()`, `[]`, `''` and `""`
+  them, without asking, and file type icons in the folder view (off by
+  default; they need a Nerd Font in the terminal, which zedit cannot
+  detect). Editor: which of `{}`, `()`, `[]`, `''` and `""`
   are paired automatically, automatic indentation (off, Enter inserts a
   plain line break), fuzzy and case sensitive code completion, the
   completion prefix length, and line numbers. Color Style: the color

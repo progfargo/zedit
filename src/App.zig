@@ -3644,6 +3644,7 @@ fn drawBody(self: *App, win: vaxis.Window, arena: Allocator) !void {
 
     if (self.tree_visible) {
         const tree_win = self.panel(win, 0, 0, tree_width, content_height, " Folders ", .tree);
+        self.tree.icons = self.general_options.file_icons;
         self.tree.draw(tree_win, self.theme, self.focus == .tree);
     }
 

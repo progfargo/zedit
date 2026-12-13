@@ -44,6 +44,9 @@ pub const General = struct {
     /// modified/deleted": files without unsaved changes are reloaded or
     /// closed without asking.
     auto_reload: bool = false,
+    /// Nerd Font icons before the folder view's names; off by default, as
+    /// zedit cannot tell whether the terminal's font has them.
+    file_icons: bool = false,
 };
 
 pub const Output = struct {

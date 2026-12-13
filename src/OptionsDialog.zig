@@ -192,6 +192,8 @@ fn rows(self: *OptionsDialog, out: *std.ArrayList(Row)) !void {
         .general => try out.appendSlice(self.allocator, &.{
             .{ .header = "Monitoring files for modifications" },
             .{ .check = .{ .label = "Auto reload or close unmodified files changed on the drive", .value = &self.values.general.auto_reload } },
+            .{ .header = "Folder View" },
+            .{ .check = .{ .label = "File type icons (needs a Nerd Font)", .value = &self.values.general.file_icons } },
         }),
         .editor => try self.editorRows(out),
         .build => try out.appendSlice(self.allocator, &.{

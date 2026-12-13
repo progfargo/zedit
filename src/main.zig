@@ -160,6 +160,7 @@ test {
     _ = @import("ContextMenu.zig");
     _ = @import("FileOps.zig");
     _ = @import("InputDialog.zig");
+    _ = @import("file_icons.zig");
     _ = @import("menu_box.zig");
     _ = @import("BuildMenu.zig");
     _ = @import("LspClient.zig");

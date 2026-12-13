@@ -18,6 +18,7 @@ const vaxis = @import("vaxis");
 const Theme = @import("theme.zig").Theme;
 const text_layout = @import("text_layout.zig");
 const mouse = @import("mouse.zig");
+const file_icons = @import("file_icons.zig");
 const Allocator = std.mem.Allocator;
 const Key = vaxis.Key;
 
@@ -37,6 +38,8 @@ page_size: usize = 1,
 follow_selection: bool = true,
 /// Where the rows were drawn last.
 rect: mouse.Rect = .{},
+/// Whether names get a Nerd Font icon.
+icons: bool = false,
 
 pub const Node = struct {
     name: []u8,
@@ -464,11 +467,23 @@ pub fn draw(self: *FileTree, win: vaxis.Window, theme: Theme, focused: bool) voi
             .directory => if (node.expanded) "▾ " else "▸ ",
             .file => "  ",
         };
-        const after_marker = win.printSegment(.{ .text = marker, .style = style }, .{
+        var after_marker = win.printSegment(.{ .text = marker, .style = style }, .{
             .row_offset = screen_row,
             .col_offset = @intCast(@min(node.depth * 2, win.width)),
             .wrap = .none,
         });
+        if (self.icons) {
+            const icon = switch (node.kind) {
+                .directory => if (node.expanded) file_icons.folder_open else file_icons.folder,
+                .file => file_icons.forFile(node.name),
+            };
+            _ = win.printSegment(.{ .text = icon, .style = style }, .{
+                .row_offset = screen_row,
+                .col_offset = after_marker.col,
+                .wrap = .none,
+            });
+            after_marker.col +|= 2;
+        }
         _ = win.printSegment(.{ .text = node.label, .style = style }, .{
             .row_offset = screen_row,
             .col_offset = after_marker.col,
