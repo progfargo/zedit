@@ -453,8 +453,14 @@ pub fn goTo(self: *Editor, row: usize, byte_column: usize) !void {
     const line = try self.loadLine(self.row);
     self.col = if (byte_column >= line.len) line.len else text_layout.prevBoundary(line, byte_column + 1);
     self.goal_column = null;
-    self.scroll_row = self.row -| self.view_height / 2;
+    // QPlainTextEdit::centerCursor: the last line goes no higher than the
+    // bottom of the view.
+    self.scroll_row = @min(self.row -| self.view_height / 2, self.rope.lineCount() -| self.view_height);
     self.follow_cursor = true;
+}
+
+pub fn lineCount(self: Editor) usize {
+    return self.rope.lineCount();
 }
 
 // ---------------------------------------------------------------------------

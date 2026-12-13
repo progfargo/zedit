@@ -21,6 +21,7 @@ const OutputPanel = @import("OutputPanel.zig");
 const BuildRunner = @import("BuildRunner.zig");
 const Clipboard = @import("Clipboard.zig");
 const FindPanel = @import("FindPanel.zig");
+const QuickOpen = @import("QuickOpen.zig");
 const theme_module = @import("theme.zig");
 const text_layout = @import("text_layout.zig");
 const Theme = theme_module.Theme;
@@ -38,6 +39,7 @@ output: OutputPanel,
 runner: BuildRunner,
 clipboard: Clipboard,
 find: FindPanel,
+quick_open: QuickOpen,
 
 /// Replaced by main.zig once the terminal's capabilities are known.
 theme: Theme = theme_module.basic16,
@@ -88,6 +90,7 @@ pub fn init(allocator: Allocator, io: std.Io, root_path: []const u8) !App {
         .runner = BuildRunner.init(allocator, io),
         .clipboard = Clipboard.init(allocator),
         .find = FindPanel.init(allocator),
+        .quick_open = QuickOpen.init(allocator),
     };
     app.output.print(.info, "Choose a file in the tree and press Enter. Ctrl+B builds, Ctrl+R runs, Ctrl+T tests.", .{});
     return app;
@@ -100,6 +103,7 @@ pub fn deinit(self: *App) void {
     self.output.deinit();
     self.clipboard.deinit();
     self.find.deinit();
+    self.quick_open.deinit();
     self.build_output.deinit(self.allocator);
     self.* = undefined;
 }
@@ -119,6 +123,12 @@ pub fn handleKey(self: *App, key: Key) void {
 
 pub fn handlePaste(self: *App, text: []const u8) void {
     self.quit_confirmation_pending = false;
+    if (self.quick_open.visible) {
+        self.quick_open.paste(text) catch |err| {
+            self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
+        };
+        return;
+    }
     if (self.focus == .find) {
         self.find.paste(text) catch |err| {
             self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
@@ -132,6 +142,20 @@ pub fn handlePaste(self: *App, text: []const u8) void {
 }
 
 fn dispatchKey(self: *App, key: Key) !void {
+    // The popup takes every key while it is open, as a Qt popup does.
+    if (self.quick_open.visible) {
+        switch (try self.quick_open.handleKey(key)) {
+            .none => {},
+            .close => self.quick_open.hide(),
+            .go_to_line => |line| {
+                self.quick_open.hide();
+                // LiteEditorWidgetBase::gotoLine(line - 1, 0, center).
+                try self.editor.goTo(line - 1, 0);
+                self.focus = .editor;
+            },
+        }
+        return;
+    }
     if (key.matches('q', .{ .ctrl = true })) return self.requestQuit();
     self.quit_confirmation_pending = false;
 
@@ -157,6 +181,8 @@ fn dispatchKey(self: *App, key: Key) !void {
     // LiteIDE litefind: Find Ctrl+F, Find Next F3 (GNOME: Ctrl+G), Find
     // Previous Shift+F3 (GNOME: Ctrl+Shift+G), Replace Ctrl+H (GNOME and
     // Windows; legacy terminals send it as Backspace), Escape closes.
+    // LiteIDE liteeditor: Go to Line "Ctrl+L", through Quick Open.
+    if (key.matches('l', .{ .ctrl = true })) return self.quick_open.showLines(self.editor.lineCount());
     if (key.matches('f', .{ .ctrl = true })) return self.showFind(false);
     if (key.matches('h', .{ .ctrl = true })) return self.showFind(true);
     if (key.matches(Key.f3, .{}) or key.matches('g', .{ .ctrl = true })) return self.findNext(false);
@@ -452,6 +478,10 @@ pub fn draw(self: *App, win: vaxis.Window, arena: Allocator) !void {
         " Output ";
     const output_win = self.panel(win, tree_width, editor_height + find_height, editor_width, output_height, output_title, .output);
     self.output.draw(output_win, self.theme, self.focus == .output);
+
+    if (self.quick_open.visible) {
+        self.quick_open.draw(win.child(.{ .x_off = tree_width, .y_off = 1, .width = editor_width }), self.theme);
+    }
 
     try self.drawStatusBar(win.child(.{ .y_off = win.height -| 1, .height = 1 }), arena);
 }

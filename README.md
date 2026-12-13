@@ -31,6 +31,7 @@ downloaded by `zig build`.
 | F4 / Shift+F4 | anywhere | jump to the next / previous error or warning |
 | Ctrl+S | anywhere | save |
 | Ctrl+Q | anywhere | quit (press twice if there are unsaved changes) |
+| Ctrl+L | anywhere | go to line (Quick Open with `:`; Enter goes, Escape closes) |
 | Ctrl+F | anywhere | open the find panel with the selection or the word under the cursor |
 | Ctrl+H | anywhere | open the find panel in replace mode (needs a terminal that tells Ctrl+H from Backspace) |
 | F3, Ctrl+G / Shift+F3, Ctrl+Shift+G | anywhere | find next / previous |
@@ -110,6 +111,11 @@ downloaded by `zig build`.
   names are escaped before they reach the terminal.
 - **Layout:** as in LiteIDE, the file tree takes the full height on the left;
   the find panel (while open) and the output panel sit under the editor.
+- **Go to line:** as in LiteIDE, Ctrl+L opens Quick Open with `:` and a
+  line number after it; Enter puts the cursor at the start of that line and
+  centers it (the last line stays at the bottom of the view), and an invalid
+  number leaves the popup open. LiteIDE's other Quick Open filters (files,
+  symbols) and its navigation history are not there yet.
 - **Find and replace:** follows LiteIDE's find panel. The options default to
   LiteIDE's: whole word, match case and wrap around on, regular expression
   off; they last for the session (LiteIDE saves them). Matches stay within a
