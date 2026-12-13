@@ -33,6 +33,7 @@ downloaded by `zig build`.
 | Ctrl+Shift+S | anywhere | save as (needs a terminal that tells it from Ctrl+S) |
 | Ctrl+N | anywhere | new file |
 | Ctrl+Q | anywhere | quit; asks about each file with unsaved changes (press twice while a build runs) |
+| Alt+← / Alt+→ | anywhere | navigate backward / forward through the navigation history |
 | Ctrl+W | anywhere | close the current file; asks first if it has unsaved changes |
 | Ctrl+Tab, Alt+. / Ctrl+Shift+Tab, Alt+, | anywhere | next / previous tab (Ctrl+Tab needs a terminal that can send it) |
 | Ctrl+L | anywhere | go to line (Quick Open with `:`; Enter goes, Escape closes) |
@@ -137,6 +138,15 @@ downloaded by `zig build`.
   Enter), No (N) and Cancel (C or Escape). Closing a tab selects the one to
   its right, or else the one to its left. zedit starts with an empty
   untitled tab, which the first opened file replaces.
+- **Navigation history:** follows LiteIDE's EditorManager. Positions (file,
+  cursor and scroll) are added when switching or closing tabs, before Ctrl+L
+  jumps to another line, and as the cursor moves: LiteIDE's editor
+  remembers the position at one cursor change and adds it at the next one
+  that lands on a different line, so ordinary moves are recorded too. The
+  same position twice in a row is kept once, and the history keeps under
+  100 positions. Going back or forward reopens closed files; a position
+  whose file can no longer be opened is dropped when going back. Positions
+  are clamped if the file got shorter.
 - **New File and Save As:** a popup asks for the path where LiteIDE shows
   a dialog. New File starts in the open file's folder (LiteIDE: the home
   folder when no file is open; zedit uses the tree's folder), creates

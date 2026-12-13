@@ -79,6 +79,9 @@ path_purpose: PathPurpose = .new_file,
 /// Save As: the editor to save, and what to do once it is saved.
 path_editor: ?*Editor = null,
 path_then: Then = .none,
+/// LiteIDE's navigation history (Alt+Left / Alt+Right).
+history: std.ArrayList(Location) = .empty,
+history_position: usize = 0,
 /// While quitting: the next editor to ask about.
 quit_next: usize = 0,
 
@@ -101,6 +104,12 @@ const Prompt = union(enum) {
 };
 
 const PathPurpose = enum { new_file, save_as };
+
+/// EditorManager's EditLocation.
+const Location = struct {
+    path: []u8,
+    state: Editor.ViewState,
+};
 
 /// What a save started by closing or quitting continues with.
 const Then = enum { none, close, quit };
@@ -165,6 +174,8 @@ pub fn deinit(self: *App) void {
     self.file_search.deinit();
     self.search_panel.deinit();
     self.path_prompt.deinit();
+    for (self.history.items) |location| self.allocator.free(location.path);
+    self.history.deinit(self.allocator);
     self.search_files.deinit(self.allocator);
     self.search_matches.deinit(self.allocator);
     self.build_output.deinit(self.allocator);
@@ -193,6 +204,7 @@ pub fn handleKey(self: *App, key: Key) void {
     self.dispatchKey(key) catch |err| {
         self.output.print(.err, "Error: {s}", .{@errorName(err)});
     };
+    self.trackNavigation();
 }
 
 pub fn handlePaste(self: *App, text: []const u8) void {
@@ -226,6 +238,7 @@ pub fn handlePaste(self: *App, text: []const u8) void {
     self.editor.paste(text) catch |err| {
         self.output.print(.err, "Paste failed: {s}", .{@errorName(err)});
     };
+    self.trackNavigation();
 }
 
 fn dispatchKey(self: *App, key: Key) !void {
@@ -245,6 +258,8 @@ fn dispatchKey(self: *App, key: Key) !void {
             .close => self.quick_open.hide(),
             .go_to_line => |line| {
                 self.quick_open.hide();
+                // QuickOpenLines::selected
+                if (line - 1 != self.editor.row) self.addHistory(self.editor, null);
                 // LiteEditorWidgetBase::gotoLine(line - 1, 0, center).
                 try self.editor.goTo(line - 1, 0);
                 self.focus = .editor;
@@ -263,6 +278,9 @@ fn dispatchKey(self: *App, key: Key) !void {
     // "Ctrl+Shift+Tab". Legacy terminals cannot send Ctrl+Tab; Alt+. and
     // Alt+, do the same.
     if (key.matches('w', .{ .ctrl = true })) return self.closeEditor(self.current);
+    // LiteIDE: Backward "Alt+Left", Forward "Alt+Right".
+    if (key.matches(Key.left, .{ .alt = true })) return self.goBack();
+    if (key.matches(Key.right, .{ .alt = true })) return self.goForward();
     if (key.matches(Key.tab, .{ .ctrl = true }) or key.matches('.', .{ .alt = true })) return self.switchTab(true);
     if (key.matches(Key.tab, .{ .ctrl = true, .shift = true }) or key.matches(',', .{ .alt = true })) return self.switchTab(false);
     // LiteIDE gosrc.xml: Build "Ctrl+B;F7", BuildAndRun "Ctrl+R;Ctrl+F7"
@@ -465,11 +483,19 @@ fn setCurrent(self: *App, index: usize) void {
     self.editor = self.editors.items[index];
 }
 
+/// EditorManager::setCurrentEditor: switching to another editor first adds
+/// the current one's position to the navigation history, unless the switch
+/// comes from going back or forward.
+fn switchTo(self: *App, index: usize, record: bool) void {
+    if (record and self.editors.items[index] != self.editor) self.addHistory(self.editor, null);
+    self.setCurrent(index);
+}
+
 /// EditorManager::gotoNextTab / gotoPrevTab.
 fn switchTab(self: *App, forward: bool) void {
     const count = self.editors.items.len;
     const index = if (forward) (self.current + 1) % count else (self.current + count - 1) % count;
-    self.setCurrent(index);
+    self.switchTo(index, true);
     self.focus = .editor;
 }
 
@@ -503,10 +529,11 @@ fn isPristine(editor: *Editor) bool {
 }
 
 /// EditorManager::openEditor: switches to the file's tab, or opens it in a
-/// new tab at the end. Returns false if it could not be opened.
-fn openTab(self: *App, path: []const u8) !bool {
+/// new tab at the end. Returns false if it could not be opened. `record`
+/// is false when going back or forward.
+fn openTab(self: *App, path: []const u8, record: bool) !bool {
     if (try self.findEditor(path)) |index| {
-        self.setCurrent(index);
+        self.switchTo(index, record);
         return true;
     }
     const editor = try self.newEditor();
@@ -516,6 +543,7 @@ fn openTab(self: *App, path: []const u8) !bool {
         return false;
     };
     if (self.editors.items.len == 1 and isPristine(self.editors.items[0])) {
+        // Untitled, so there is no position to add to the history.
         self.destroyEditor(self.editors.items[0]);
         self.editors.items[0] = editor;
         self.setCurrent(0);
@@ -524,7 +552,7 @@ fn openTab(self: *App, path: []const u8) !bool {
             self.destroyEditor(editor);
             return err;
         };
-        self.setCurrent(self.editors.items.len - 1);
+        self.switchTo(self.editors.items.len - 1, record);
     }
     return true;
 }
@@ -551,9 +579,96 @@ fn removeEditor(self: *App, index: usize) !void {
         self.setCurrent(0);
         return;
     }
+    // The tab widget switches to the next tab while the closing editor is
+    // still current, so its position goes into the history.
+    if (self.editors.items[index] == self.editor) self.addHistory(self.editor, null);
     const editor = self.editors.orderedRemove(index);
     self.destroyEditor(editor);
     self.setCurrent(@min(index, self.editors.items.len - 1));
+}
+
+// ---------------------------------------------------------------------------
+// Navigation history (LiteIDE EditorManager)
+// ---------------------------------------------------------------------------
+
+/// The current editor's cursor changes may add a position; see
+/// Editor.takeNavigationState.
+fn trackNavigation(self: *App) void {
+    const state = self.editor.takeNavigationState() orelse return;
+    self.addHistory(self.editor, state);
+}
+
+/// EditorManager::addNavigationHistory: inserts at the current position;
+/// the same location twice in a row is kept once, and the history stays
+/// under 100 entries.
+fn addHistory(self: *App, editor: *Editor, saved: ?Editor.ViewState) void {
+    if (editor != self.editor) return;
+    const path = editor.path orelse return;
+    const state = saved orelse editor.viewState();
+    self.history_position = @min(self.history_position, self.history.items.len);
+    if (self.history_position > 0) {
+        const previous = self.history.items[self.history_position - 1];
+        if (std.mem.eql(u8, previous.path, path) and previous.state.eql(state)) return;
+    }
+    const owned = self.allocator.dupe(u8, path) catch return;
+    self.history.insert(self.allocator, self.history_position, .{ .path = owned, .state = state }) catch {
+        self.allocator.free(owned);
+        return;
+    };
+    self.history_position += 1;
+    while (self.history.items.len >= 100) {
+        if (self.history_position > 50) {
+            self.allocator.free(self.history.orderedRemove(0).path);
+            self.history_position -= 1;
+        } else {
+            self.allocator.free(self.history.pop().?.path);
+        }
+    }
+}
+
+/// EditorManager::updateCurrentPositionInNavigationHistory.
+fn updateCurrentHistoryPosition(self: *App) !void {
+    const path = self.editor.path orelse return;
+    const state = self.editor.viewState();
+    if (self.history_position < self.history.items.len) {
+        const location = &self.history.items[self.history_position];
+        if (!std.mem.eql(u8, location.path, path)) {
+            const owned = try self.allocator.dupe(u8, path);
+            self.allocator.free(location.path);
+            location.path = owned;
+        }
+        location.state = state;
+    } else {
+        const owned = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(owned);
+        try self.history.append(self.allocator, .{ .path = owned, .state = state });
+    }
+}
+
+/// EditorManager::goBack: a location whose file cannot be opened is
+/// dropped.
+fn goBack(self: *App) !void {
+    try self.updateCurrentHistoryPosition();
+    if (self.history_position == 0) return;
+    self.history_position -= 1;
+    const location = self.history.items[self.history_position];
+    if (try self.openTab(location.path, false)) {
+        try self.editor.restoreViewState(location.state);
+        self.focus = .editor;
+    } else {
+        self.allocator.free(self.history.orderedRemove(self.history_position).path);
+    }
+}
+
+/// EditorManager::goForward.
+fn goForward(self: *App) !void {
+    try self.updateCurrentHistoryPosition();
+    if (self.history_position + 1 >= self.history.items.len) return;
+    self.history_position += 1;
+    const location = self.history.items[self.history_position];
+    if (!try self.openTab(location.path, false)) return;
+    try self.editor.restoreViewState(location.state);
+    self.focus = .editor;
 }
 
 fn answerPrompt(self: *App, key: Key) !void {
@@ -739,7 +854,7 @@ fn refreshTree(self: *App) void {
 
 fn openFile(self: *App, path: []const u8) !void {
     const already_open = try self.findEditor(path) != null;
-    if (!try self.openTab(path)) return;
+    if (!try self.openTab(path, true)) return;
     self.focus = .editor;
     if (already_open) return;
     self.output.print(.info, "Opened {s} ({d} lines, {s}, {s})", .{
@@ -900,7 +1015,7 @@ fn jumpTo(self: *App, location: OutputPanel.Location) !void {
 /// Opens `path` (unless it is the open file) and puts the cursor on `row`
 /// at `byte_column`, centered.
 fn openAt(self: *App, path: []const u8, row: usize, byte_column: usize) !void {
-    if (!try self.openTab(path)) return;
+    if (!try self.openTab(path, true)) return;
     try self.editor.goTo(row, byte_column);
     self.focus = .editor;
 }

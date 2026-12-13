@@ -83,6 +83,13 @@ view_height: usize = 1,
 /// the cursor; any other key brings the cursor back into view.
 follow_cursor: bool = true,
 
+/// LiteEditorWidgetBase's navigation state; see `takeNavigationState`.
+nav_interesting: bool = false,
+nav_last_line: ?usize = null,
+nav_state: ViewState = .{},
+/// The cursor `takeNavigationState` saw last.
+nav_seen: ?Pos = null,
+
 /// Scratch copy of one line, reused by the key handlers.
 line_buffer: std.ArrayList(u8) = .empty,
 
@@ -142,6 +149,9 @@ pub fn open(self: *Editor, io: std.Io, path: []const u8) !void {
     self.goal_column = null;
     self.scroll_row = 0;
     self.scroll_column = 0;
+    self.nav_interesting = false;
+    self.nav_last_line = null;
+    self.nav_seen = null;
 }
 
 pub fn save(self: *Editor, io: std.Io) !void {
@@ -471,6 +481,61 @@ pub fn goTo(self: *Editor, row: usize, byte_column: usize) !void {
     // bottom of the view.
     self.scroll_row = @min(self.row -| self.view_height / 2, self.rope.lineCount() -| self.view_height);
     self.follow_cursor = true;
+}
+
+/// What LiteEditorWidgetBase::saveState keeps for navigation: the scroll
+/// position and the cursor (code folding aside, which zedit lacks).
+pub const ViewState = struct {
+    scroll_row: usize = 0,
+    scroll_column: usize = 0,
+    row: usize = 0,
+    /// Byte offset in the line.
+    col: usize = 0,
+
+    pub fn eql(a: ViewState, b: ViewState) bool {
+        return std.meta.eql(a, b);
+    }
+};
+
+pub fn viewState(self: Editor) ViewState {
+    return .{ .scroll_row = self.scroll_row, .scroll_column = self.scroll_column, .row = self.row, .col = self.col };
+}
+
+/// LiteEditorWidgetBase::restoreState: the cursor and the scroll position
+/// come back, clamped to the text as it is now.
+pub fn restoreViewState(self: *Editor, state: ViewState) !void {
+    self.anchor = null;
+    self.goal_column = null;
+    self.row = @min(state.row, self.rope.lineCount() - 1);
+    const line = try self.loadLine(self.row);
+    self.col = if (state.col >= line.len) line.len else text_layout.prevBoundary(line, state.col + 1);
+    self.scroll_row = @min(state.scroll_row, self.rope.lineCount() - 1);
+    self.scroll_column = state.scroll_column;
+    self.follow_cursor = true;
+    // The restored position is not added to the history; it is the base for
+    // the next change.
+    self.nav_seen = .{ .row = self.row, .col = self.col };
+    self.nav_state = self.viewState();
+    self.nav_interesting = true;
+}
+
+/// LiteEditorWidgetBase::slotCursorPositionChanged, run after each event:
+/// when the cursor has moved, either the position is remembered, or (the
+/// time after, if the line changed) the remembered position is returned
+/// for the navigation history.
+pub fn takeNavigationState(self: *Editor) ?ViewState {
+    const cursor: Pos = .{ .row = self.row, .col = self.col };
+    if (self.nav_seen) |seen| if (seen.row == cursor.row and seen.col == cursor.col) return null;
+    self.nav_seen = cursor;
+    if (!self.nav_interesting) {
+        self.nav_state = self.viewState();
+        self.nav_interesting = true;
+        return null;
+    }
+    if (self.nav_last_line == self.row) return null;
+    self.nav_last_line = self.row;
+    self.nav_interesting = false;
+    return self.nav_state;
 }
 
 pub fn lineCount(self: Editor) usize {
@@ -2429,4 +2494,31 @@ test "replace all wraps around to where it started and is one undo step" {
     const r = try other.replace(&word, "x", false, null);
     try testing.expectEqual(3, r.replaced);
     try expectText(&other, "x abc x_ x");
+}
+
+test "navigation state follows LiteEditorWidgetBase::slotCursorPositionChanged" {
+    var editor = try editorWithText("a\nb\nc\nd\ne\n");
+    defer editor.deinit();
+    // The first change remembers the position, the next on another line
+    // hands it over.
+    try testing.expectEqual(null, editor.takeNavigationState());
+    try editor.goTo(2, 0);
+    const first = editor.takeNavigationState().?;
+    try testing.expectEqual(0, first.row);
+    // No change, nothing to report.
+    try testing.expectEqual(null, editor.takeNavigationState());
+    try editor.goTo(3, 0);
+    try testing.expectEqual(null, editor.takeNavigationState());
+    // Same line as the last report: still waiting.
+    try editor.goTo(2, 0);
+    try testing.expectEqual(null, editor.takeNavigationState());
+    try editor.goTo(4, 0);
+    try testing.expectEqual(3, editor.takeNavigationState().?.row);
+
+    try editor.restoreViewState(.{ .row = 9, .col = 5, .scroll_row = 9 });
+    try testing.expectEqual(5, editor.row);
+    try testing.expectEqual(0, editor.col);
+    try testing.expectEqual(null, editor.takeNavigationState());
+    try editor.goTo(1, 0);
+    try testing.expectEqual(5, editor.takeNavigationState().?.row);
 }
